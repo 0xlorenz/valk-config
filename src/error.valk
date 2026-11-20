@@ -1,0 +1,30 @@
+/// Thrown when loading, parsing, or decoding configuration fails.
+///
+/// - `io`: a required file could not be read, or updating an environment variable failed.
+/// - `syntax`: a configuration file or `.env` input could not be parsed.
+/// - `format`: a file extension is not recognized by `Loader.add_file`.
+/// - `missing`: a required configuration field is absent or empty.
+/// - `type`: a configuration value cannot be converted to the target field's type.
++ error Error (io, syntax, format, missing, type) payload {
+    message: String
+    path: String ("")
+    source: String ("")
+    line: uint (0)
+}
+
+fn format_path_source(path: String, source: String) String {
+    let label = path.is_empty() ? "config" : "'" + path + "'"
+    if source.is_empty() : return label
+    return label + " (from " + source + ")"
+}
+
+fn line_at_offset(text: String, offset: uint) uint {
+    let limit = offset < text.bytes ? offset : text.bytes
+    let line: uint = 1
+    let i: uint = 0
+    while i < limit {
+        if text[i] == '\n' : line++
+        i++
+    }
+    return line
+}

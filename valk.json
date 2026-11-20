@@ -1,0 +1,23 @@
+{
+    "name": "config",
+    "use": "0.8.10",
+    "require": {
+        "valk": {
+            "min": "0.8.10"
+        }
+    },
+    "dependencies": {
+        "toml": {
+            "src": "github.com/ctxcode/valk-toml",
+            "version": "0.3.x",
+            "current": "0.3.0",
+            "current_hash": "1aae710f4aea0ff3b34a4daf617444982a122ee6"
+        },
+        "yaml": {
+            "src": "github.com/ctxcode/valk-yaml",
+            "version": "0.2.x",
+            "current": "0.2.0",
+            "current_hash": "c6f390c5369376c23655b6bff45bae2a34866703"
+        }
+    }
+}

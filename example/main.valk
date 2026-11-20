@@ -1,0 +1,71 @@
+use config
+
+class ServerConfig {
+    host: String ("127.0.0.1") `config: "bind-host"`
+    port: uint (8080)
+}
+
+class DatabaseConfig {
+    host: String ("localhost")
+    port: uint (5432)
+    name: String ("app")
+    password: String ("") $tag(env: "DB_PASSWORD", secret, required)
+}
+
+class AppConfig {
+    name: String ("demo")
+    debug: bool (false)
+    features: Array[String] (.{})
+    server: ServerConfig
+    db: DatabaseConfig
+    runtime_note: String ("internal") $tag(config: "-")
+}
+
+fn main() {
+    let loader = config.Loader.new()
+
+    // 1. Base configuration (TOML)
+    loader.add_toml("
+name = \"billing-api\"
+features = [\"metrics\", \"health\"]
+
+[server]
+bind-host = \"0.0.0.0\"
+port = 8080
+
+[db]
+host = \"db.internal\"
+port = 5432
+name = \"billing\"
+", "config.toml") ! panic(E.message)
+
+    // 2. Local overrides (YAML)
+    loader.add_yaml("
+debug: true
+server:
+  port: 9000
+", "config.local.yaml") ! panic(E.message)
+
+    // 3. .env secrets and environment overrides
+    loader.add_dotenv("
+# Local secrets
+export DB_PASSWORD=\"s3cr3t-p@ss\"
+APP_DB__PORT=6432
+APP_FEATURES=metrics, health, tracing
+", "APP_", "__", ".env") ! panic(E.message)
+
+    // 4. Process environment variables (e.g. APP_SERVER__PORT=9090)
+    loader.add_env("APP_")
+
+    // 5. Explicit override (e.g. from a CLI flag)
+    loader.set("server.port", "9443")
+
+    let cfg = loader.load[AppConfig]() ! panic(E.message)
+    println("Loaded: " + cfg.name + " on " + cfg.server.host + ":" + cfg.server.port)
+    println("DB: " + cfg.db.host + ":" + cfg.db.port + "/" + cfg.db.name + " (source: " + (loader.source_of("db.port") ?? "default") + ")")
+    println("Features: " + cfg.features.join(", "))
+
+    // Safe to log: all $tag(secret) fields become "[REDACTED]"
+    println("\n--- redacted debug ---")
+    println(config.redact_debug(cfg, true))
+}

@@ -1,0 +1,402 @@
+use config
+use valk.core
+use valk.json
+
+enum LogLevel : int {
+    debug (1)
+    info (2)
+    warn (3)
+    error (4)
+}
+
+struct PointStruct {
+    x: int (0) $tag(config: "px")
+    y: int (0) $tag(json: "py")
+}
+
+class TagFallbackConfig {
+    from_config: String ("a") $tag(config: "cfg-key", json: "json-key")
+    from_json: String ("b") $tag(json: "json-only")
+    from_toml: String ("c") $tag(toml: "toml-only")
+    from_yaml: String ("d") $tag(yaml: "yaml-only")
+    skipped: String ("keep-default") $tag(config: "-")
+    json_skipped_not_cfg: String ("j") $tag(json: "-")
+    origin: PointStruct
+}
+
+class CoerceConfig {
+    flag_true: bool (false)
+    flag_false: bool (true)
+    i8_val: i8 (0)
+    u8_val: u8 (0)
+    i32_val: i32 (0)
+    u64_val: u64 (0)
+    f32_val: f32 (0.0)
+    f64_val: f64 (0.0)
+    level: LogLevel (LogLevel.info)
+    ports: Array[uint] (.{})
+    words: Array[String] (.{})
+    flags: Array[bool] (.{})
+    unique: HashSet[String] (.{})
+    queue: Deque[int] (.{})
+    labels: Map[int] (.{})
+    extra: FlatMap[String, String] (.{})
+    note: ?String (null)
+    opt_port: ?uint (null)
+    raw: json.Value (null)
+}
+
+class SecretNested {
+    api_token: String ("") $tag(env: "VCFG_API_TOKEN", secret, required)
+    pin: uint (0) $tag(secret)
+    opt_key: ?String (null) $tag(secret)
+}
+
+class EnvTagApp {
+    service: String ("app")
+    database_url: String ("") $tag(env: "VCFG_DATABASE_URL", required)
+    auth: SecretNested
+    allowed_origins: Array[String] (.{}) $tag(required)
+}
+
+class RequiredZeroConfig {
+    enabled: bool (true) $tag(required)
+    retries: int (3) $tag(required)
+    token: String ("default-ignored") $tag(required)
+}
+
+class CustomEndpoint {
+    raw: String
+
+    + fn to_json_string() String {
+        return "EP:" + this.raw
+    }
+
+    + static fn from_json_value(value: json.Value) CustomEndpoint !LookupError {
+        if !value.is_string : throw .missing
+        let text = value.string
+        if !text.starts_with("EP:") : throw .missing
+        return CustomEndpoint { raw: text.range(3, text.bytes - 3) }
+    }
+}
+
+class WorkerNode {
+    name: String
+    weight: uint (1)
+}
+
+class ClusterConfig {
+    primary: CustomEndpoint
+    workers: Array[WorkerNode] (.{})
+}
+
+test "typed: tag name priority (config > json/toml/yaml > prop.name) and skip" {
+    let loader = config.Loader.new()
+    loader.add_json("{
+        \"cfg-key\": \"v1\",
+        \"json-key\": \"wrong\",
+        \"json-only\": \"v2\",
+        \"toml-only\": \"v3\",
+        \"yaml-only\": \"v4\",
+        \"skipped\": \"attacker\",
+        \"json_skipped_not_cfg\": \"v5\",
+        \"origin\": { \"px\": 11, \"py\": 22 }
+    }") ! { assert(false) return }
+
+    let cfg = loader.load[TagFallbackConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.from_config == "v1")
+    assert(cfg.from_json == "v2")
+    assert(cfg.from_toml == "v3")
+    assert(cfg.from_yaml == "v4")
+    assert(cfg.skipped == "keep-default")
+    assert(cfg.json_skipped_not_cfg == "v5")
+    assert(cfg.origin.x == 11)
+    assert(cfg.origin.y == 22)
+}
+
+test "typed: env string coercion for bool, sized ints, floats, enum, arrays, sets, deques, maps" {
+    // Test all truthy and falsy spellings for bool
+    let truthy = Array[String]{ "true", "TRUE", "1", "yes", "Yes", "on", "ON" }
+    each truthy as s {
+        let l = config.Loader.new()
+        l.set("flag_true", s)
+        let c = l.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+        assert(c.flag_true == true)
+    }
+
+    let falsy = Array[String]{ "false", "FALSE", "0", "no", "No", "off", "OFF" }
+    each falsy as s {
+        let l = config.Loader.new()
+        l.set("flag_false", s)
+        let c = l.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+        assert(c.flag_false == false)
+    }
+
+    let loader = config.Loader.new()
+    loader.add_env_map(Map[String]{
+        "APP_FLAG_TRUE" => "yes"
+        "APP_FLAG_FALSE" => "off"
+        "APP_I8_VAL" => "-42"
+        "APP_U8_VAL" => "255"
+        "APP_I32_VAL" => "-100000"
+        "APP_U64_VAL" => "10000000000000"
+        "APP_F32_VAL" => "1.5"
+        "APP_F64_VAL" => "3.1415926535"
+        "APP_LEVEL" => "3"
+        "APP_PORTS" => "80, 443, 8080"
+        "APP_WORDS" => "alpha, beta , gamma"
+        "APP_FLAGS" => "true, 0, yes, off"
+        "APP_UNIQUE" => "a, b, a"
+        "APP_QUEUE" => "10, 20, 30"
+        "APP_LABELS__WORKERS" => "8"
+        "APP_EXTRA__REGION" => "eu-west-1"
+        "APP_NOTE" => "hello"
+        "APP_OPT_PORT" => "9000"
+        "APP_RAW" => "raw-text"
+    }, "APP_", "__")
+
+    let cfg = loader.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.flag_true == true)
+    assert(cfg.flag_false == false)
+    assert(cfg.i8_val == -42)
+    assert(cfg.u8_val == 255)
+    assert(cfg.i32_val == -100000)
+    assert(cfg.u64_val == 10000000000000)
+    assert(cfg.f32_val > 1.49 && cfg.f32_val < 1.51)
+    assert(cfg.f64_val > 3.14159 && cfg.f64_val < 3.1416)
+    assert(cfg.level == LogLevel.warn)
+    assert(cfg.ports.length == 3)
+    assert((cfg.ports.get(0) !!) == 80)
+    assert((cfg.ports.get(1) !!) == 443)
+    assert((cfg.ports.get(2) !!) == 8080)
+    assert(cfg.words.length == 3)
+    assert((cfg.words.get(1) !!) == "beta")
+    assert(cfg.flags.length == 4)
+    assert((cfg.flags.get(0) !!) == true)
+    assert((cfg.flags.get(1) !!) == false)
+    assert((cfg.flags.get(2) !!) == true)
+    assert((cfg.flags.get(3) !!) == false)
+    assert(cfg.unique.length == 2)
+    assert(cfg.unique.has("a"))
+    assert(cfg.unique.has("b"))
+    assert(cfg.queue.length == 3)
+    assert((cfg.labels.get("workers") !!) == 8)
+    assert((cfg.extra.get("region") !!) == "eu-west-1")
+    assert((cfg.note ?? "") == "hello")
+    assert((cfg.opt_port ?? 0) == 9000)
+    assert(cfg.raw.string == "raw-text")
+}
+
+test "typed: $tag(env), $tag(required), $tag(secret), and redact_debug" {
+    core.setenv("VCFG_DATABASE_URL", "postgres://user:pass@db/prod") ! { assert(false) return }
+    core.unsetenv("VCFG_API_TOKEN") ! { assert(false) return }
+
+    let loader = config.Loader.new()
+    // Base TOML lacks auth table entirely; dotenv supplies VCFG_API_TOKEN; proc env supplies VCFG_DATABASE_URL
+    loader.add_toml("
+        service = \"billing\"
+        allowed_origins = [\"https://app.example.com\"]
+    ", "app.toml") ! { assert(false) return }
+    loader.add_dotenv("VCFG_API_TOKEN=super-secret-token-123\n", "", "__", ".env") ! { assert(false) return }
+    loader.set("auth.pin", "4321")
+
+    let cfg = loader.load[EnvTagApp]() ! {
+        core.unsetenv("VCFG_DATABASE_URL") _
+        println(E.message)
+        assert(false)
+        return
+    }
+    core.unsetenv("VCFG_DATABASE_URL") _
+
+    assert(cfg.service == "billing")
+    assert(cfg.database_url == "postgres://user:pass@db/prod")
+    assert(cfg.auth.api_token == "super-secret-token-123")
+    assert(cfg.auth.pin == 4321)
+    assert(!isset(cfg.auth.opt_key))
+    assert(cfg.allowed_origins.length == 1)
+
+    // redact_debug must hide all secret fields and keep non-secret fields
+    let redacted = config.redact_debug(cfg)
+    assert(redacted.contains("\"service\":\"billing\""))
+    assert(redacted.contains("\"api_token\":\"[REDACTED]\""))
+    assert(redacted.contains("\"pin\":\"[REDACTED]\""))
+    assert(redacted.contains("\"opt_key\":null"))
+    assert(!redacted.contains("super-secret-token-123"))
+    assert(!redacted.contains("4321"))
+
+    // Non-null nullable secret is also redacted
+    cfg.auth.opt_key = "another-secret"
+    let redacted2 = config.redact_debug(cfg, true)
+    assert(redacted2.contains("[REDACTED]"))
+    assert(!redacted2.contains("another-secret"))
+}
+
+test "typed: $tag(env) respects layer priority against overrides" {
+    let loader = config.Loader.new()
+    loader.add_toml("
+        database_url = \"from-toml\"
+        allowed_origins = [\"https://a\"]
+        [auth]
+        api_token = \"toml-token\"
+    ", "base.toml") ! { assert(false) return }
+
+    // Env layer overrides toml
+    loader.add_env_map(Map[String]{
+        "VCFG_DATABASE_URL" => "from-env"
+        "VCFG_API_TOKEN" => "env-token"
+    }, "UNRELATED_PREFIX_")
+
+    // Explicit override after add_env_map beats env
+    loader.set("database_url", "from-cli")
+
+    let cfg = loader.load[EnvTagApp]() ! { println(E.message) assert(false) return }
+    assert(cfg.database_url == "from-cli")
+    assert(cfg.auth.api_token == "env-token")
+}
+
+test "typed: $tag(required) enforces presence and non-empty values" {
+    // Missing required field even when default exists
+    let l1 = config.Loader.new()
+    l1.set("enabled", "false")
+    l1.set("retries", "0")
+    let failed_missing = false
+    l1.load[RequiredZeroConfig]() ! {
+        assert(error_is(E.code, missing))
+        assert(E.path == "token")
+        failed_missing = true
+    }
+    assert(failed_missing)
+
+    // Empty string on required field fails
+    let l2 = config.Loader.new()
+    l2.set("enabled", "false")
+    l2.set("retries", "0")
+    l2.set("token", "")
+    let failed_empty = false
+    l2.load[RequiredZeroConfig]() ! {
+        assert(error_is(E.code, missing))
+        assert(E.path == "token")
+        assert(E.source == "override")
+        failed_empty = true
+    }
+    assert(failed_empty)
+
+    // Explicit zero/false + non-empty string succeeds
+    let l3 = config.Loader.new()
+    l3.set("enabled", "false")
+    l3.set("retries", "0")
+    l3.set("token", "ok")
+    let cfg = l3.load[RequiredZeroConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.enabled == false)
+    assert(cfg.retries == 0)
+    assert(cfg.token == "ok")
+
+    // Empty array on required Array[String] fails
+    let l4 = config.Loader.new()
+    l4.set("database_url", "postgres://x")
+    l4.set("auth.api_token", "tok")
+    l4.set("allowed_origins", "")
+    let failed_arr = false
+    l4.load[EnvTagApp]() ! {
+        assert(error_is(E.code, missing))
+        assert(E.path == "allowed_origins")
+        failed_arr = true
+    }
+    assert(failed_arr)
+}
+
+test "typed: error messages report exact path, source, and redact secrets" {
+    // Non-secret type error reports path, source, and bad value
+    let l1 = config.Loader.new()
+    l1.add_env_map(Map[String]{ "APP_U8_VAL" => "999" }, "APP_", "__")
+    let got_range_err = false
+    l1.load[CoerceConfig]() ! {
+        assert(error_is(E.code, type))
+        assert(E.path == "u8_val")
+        assert(E.source == "env:APP_U8_VAL")
+        assert(E.message.contains("u8_val"))
+        assert(E.message.contains("env:APP_U8_VAL"))
+        assert(E.message.contains("999"))
+        got_range_err = true
+    }
+    assert(got_range_err)
+
+    // Secret field type error MUST redact the offending value
+    let l2 = config.Loader.new()
+    l2.set("database_url", "postgres://ok")
+    l2.set("auth.api_token", "tok")
+    l2.set("allowed_origins", "https://ok")
+    l2.add_env_map(Map[String]{ "APP_AUTH__PIN" => "my-leaked-secret-pin" }, "APP_", "__")
+    let got_secret_err = false
+    l2.load[EnvTagApp]() ! {
+        assert(error_is(E.code, type))
+        assert(E.path == "auth.pin")
+        assert(E.source == "env:APP_AUTH__PIN")
+        assert(E.message.contains("auth.pin"))
+        assert(E.message.contains("env:APP_AUTH__PIN"))
+        assert(E.message.contains("redacted"))
+        assert(!E.message.contains("my-leaked-secret-pin"))
+        got_secret_err = true
+    }
+    assert(got_secret_err)
+
+    // Invalid boolean string reports path and source
+    let l3 = config.Loader.new()
+    l3.set("flag_true", "maybe")
+    let got_bool_err = false
+    l3.load[CoerceConfig]() ! {
+        assert(error_is(E.code, type))
+        assert(E.path == "flag_true")
+        assert(E.source == "override")
+        got_bool_err = true
+    }
+    assert(got_bool_err)
+
+    // Strict JSON rejects string where integer is required
+    let l4 = config.Loader.new()
+    l4.add_json("{\"u8_val\": \"42\"}", "strict.json") ! { assert(false) return }
+    let got_strict_err = false
+    l4.load[CoerceConfig]() ! {
+        assert(error_is(E.code, type))
+        assert(E.path == "u8_val")
+        assert(E.source == "strict.json")
+        got_strict_err = true
+    }
+    assert(got_strict_err)
+
+    // f32 overflow is rejected
+    let l5 = config.Loader.new()
+    l5.set("f32_val", "1e40")
+    let got_f32_err = false
+    l5.load[CoerceConfig]() ! {
+        assert(error_is(E.code, type))
+        assert(E.path == "f32_val")
+        got_f32_err = true
+    }
+    assert(got_f32_err)
+}
+
+test "typed: custom from_json_value and arrays of nested objects" {
+    let loader = config.Loader.new()
+    loader.add_toml("
+        primary = \"EP:edge-1\"
+
+        [[workers]]
+        name = \"w1\"
+        weight = 3
+
+        [[workers]]
+        name = \"w2\"
+    ", "cluster.toml") ! { assert(false) return }
+
+    let cfg = loader.load[ClusterConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.primary.raw == "edge-1")
+    assert(cfg.workers.length == 2)
+    assert((cfg.workers.get(0) !!).name == "w1")
+    assert((cfg.workers.get(0) !!).weight == 3)
+    assert((cfg.workers.get(1) !!).name == "w2")
+    assert((cfg.workers.get(1) !!).weight == 1)
+
+    let debug = config.redact_debug(cfg)
+    assert(debug.contains("\"primary\":\"EP:edge-1\""))
+}

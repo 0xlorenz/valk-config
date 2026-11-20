@@ -1,0 +1,254 @@
+use config
+use valk.core
+use valk.fs
+use valk.json
+
+class PoolConfig {
+    min: uint (1)
+    max: uint (10)
+}
+
+class DbLayerConfig {
+    host: String ("127.0.0.1")
+    port: uint (5432)
+    name: String ("app")
+    ssl: bool (false)
+    pool: PoolConfig
+}
+
+class AppLayerConfig {
+    name: String ("demo")
+    debug: bool (false)
+    db: DbLayerConfig
+    tags: Array[String] (.{})
+}
+
+class KebabServer {
+    bind_host: String ("127.0.0.1") `config: "bind-host"`
+    listen_port: uint (8080) `config: "listen-port"`
+}
+
+class KebabApp {
+    http_server: KebabServer `config: "http-server"`
+}
+
+test "loader: multi-layer precedence and deep nested merging" {
+    let loader = config.Loader.new()
+
+    // Layer 1: JSON defaults
+    loader.add_json("{
+        \"name\": \"from-json\",
+        \"debug\": false,
+        \"tags\": [\"base\"],
+        \"db\": {
+            \"host\": \"json-host\",
+            \"port\": 3306,
+            \"name\": \"json_db\",
+            \"ssl\": false,
+            \"pool\": { \"min\": 2, \"max\": 16 }
+        }
+    }", "defaults.json") ! { println(E.message) assert(false) return }
+
+    // Layer 2: TOML overrides db.host and db.pool.max, preserving db.port and db.pool.min
+    loader.add_toml("
+        name = \"from-toml\"
+
+        [db]
+        host = \"toml-host\"
+
+        [db.pool]
+        max = 32
+    ", "config.toml") ! { println(E.message) assert(false) return }
+
+    // Layer 3: YAML overrides debug and tags, preserving db.*
+    loader.add_yaml("
+        debug: true
+        tags:
+          - web
+          - api
+        db:
+          ssl: true
+    ", "local.yaml") ! { println(E.message) assert(false) return }
+
+    // Layer 4: dotenv overrides db.name
+    loader.add_dotenv("APP_DB__NAME=dotenv_db\n", "APP_", "__", ".env") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    // Layer 5: env overrides db.port only (deep merge keeps db.host, db.name, db.ssl, db.pool!)
+    let env_map = Map[String]{
+        "APP_DB__PORT" => "5439"
+        "OTHER_VAR" => "ignored"
+    }
+    loader.add_env_map(env_map, "APP_", "__")
+
+    // Layer 6: explicit override via add_map and set
+    loader.add_map(Map[String]{ "db.pool.min" => "4" })
+    loader.set("name", "from-cli")
+
+    let cfg = loader.load[AppLayerConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.name == "from-cli")
+    assert(cfg.debug == true)
+    assert(cfg.tags.length == 2)
+    assert((cfg.tags.get(0) !!) == "web")
+    assert((cfg.tags.get(1) !!) == "api")
+    assert(cfg.db.host == "toml-host")
+    assert(cfg.db.port == 5439)
+    assert(cfg.db.name == "dotenv_db")
+    assert(cfg.db.ssl == true)
+    assert(cfg.db.pool.min == 4)
+    assert(cfg.db.pool.max == 32)
+
+    // Verify source tracking for each leaf key
+    assert((loader.source_of("name") ?? "") == "override")
+    assert((loader.source_of("debug") ?? "") == "local.yaml")
+    assert((loader.source_of("db.host") ?? "") == "config.toml")
+    assert((loader.source_of("db.port") ?? "") == "env:APP_DB__PORT")
+    assert((loader.source_of("db.name") ?? "") == ".env:APP_DB__NAME")
+    assert((loader.source_of("db.pool.min") ?? "") == "override")
+    assert((loader.source_of("db.pool.max") ?? "") == "config.toml")
+    assert(!isset(loader.source_of("nonexistent.path")))
+}
+
+test "loader: env vars merge cleanly over kebab-case TOML keys" {
+    let loader = config.Loader.new()
+    loader.add_toml("
+        [http-server]
+        bind-host = \"0.0.0.0\"
+        listen-port = 8080
+    ", "server.toml") ! { assert(false) return }
+
+    loader.add_env_map(Map[String]{
+        "APP_HTTP_SERVER__LISTEN_PORT" => "9090"
+    }, "APP_", "__")
+
+    let cfg = loader.load[KebabApp]() ! { println(E.message) assert(false) return }
+    assert(cfg.http_server.bind_host == "0.0.0.0")
+    assert(cfg.http_server.listen_port == 9090)
+    assert((loader.source_of("http-server.bind-host") ?? "") == "server.toml")
+    assert((loader.source_of("http-server.listen-port") ?? "") == "env:APP_HTTP_SERVER__LISTEN_PORT")
+}
+
+test "loader: add_file dispatches json, toml, yaml, yml, and .env files" {
+    let dir = fs.create_temp_dir("valk-cfg-files-") ! { assert(false) return }
+    let json_path = fs.add(dir, "base.json")
+    let toml_path = fs.add(dir, "app.toml")
+    let yaml_path = fs.add(dir, "override.yml")
+    let env_path = fs.add(dir, ".env.local")
+    let unknown_path = fs.add(dir, "bad.ini")
+
+    fs.write(json_path, "{\"name\":\"json-app\",\"db\":{\"host\":\"h1\",\"port\":1111}}") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(toml_path, "[db]\nhost = \"h2\"\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(yaml_path, "debug: true\ndb:\n  ssl: true\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(env_path, "DB__NAME=env_local_db\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(unknown_path, "a=b\n") ! { fs.delete_all(dir) _ assert(false) return }
+
+    let loader = config.Loader.new()
+    loader.add_file(json_path) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    loader.add_file(toml_path) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    loader.add_file(yaml_path) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    loader.add_file(env_path) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    loader.add_file(fs.add(dir, "missing.toml"), false) ! { fs.delete_all(dir) _ assert(false) return }
+
+    let cfg = loader.load[AppLayerConfig]() ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert(cfg.name == "json-app")
+    assert(cfg.debug == true)
+    assert(cfg.db.host == "h2")
+    assert(cfg.db.port == 1111)
+    assert(cfg.db.name == "env_local_db")
+    assert(cfg.db.ssl == true)
+
+    // Convenience load_file works on single files directly
+    let single = config.load_file[AppLayerConfig](toml_path) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert(single.db.host == "h2")
+    assert(single.db.port == 5432)
+
+    // Unsupported format throws .format
+    let got_format_err = false
+    loader.add_file(unknown_path) ! {
+        assert(error_is(E.code, format))
+        got_format_err = true
+    }
+    assert(got_format_err)
+
+    // Missing required file throws .io
+    let got_io_err = false
+    loader.add_file(fs.add(dir, "does-not-exist.yaml"), true) ! {
+        assert(error_is(E.code, io))
+        got_io_err = true
+    }
+    assert(got_io_err)
+
+    fs.delete_all(dir) _
+}
+
+test "loader: add_env and load_env read real process environment" {
+    core.setenv("VCFG_TEST_NAME", "env-service") ! { assert(false) return }
+    core.setenv("VCFG_TEST_DEBUG", "yes") ! { assert(false) return }
+    core.setenv("VCFG_TEST_DB__HOST", "10.0.0.5") ! { assert(false) return }
+    core.setenv("VCFG_TEST_DB__PORT", "6432") ! { assert(false) return }
+    core.setenv("VCFG_TEST_TAGS", "alpha, beta, gamma") ! { assert(false) return }
+
+    let cfg = config.load_env[AppLayerConfig]("VCFG_TEST_") ! {
+        core.unsetenv("VCFG_TEST_NAME") _
+        core.unsetenv("VCFG_TEST_DEBUG") _
+        core.unsetenv("VCFG_TEST_DB__HOST") _
+        core.unsetenv("VCFG_TEST_DB__PORT") _
+        core.unsetenv("VCFG_TEST_TAGS") _
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    core.unsetenv("VCFG_TEST_NAME") _
+    core.unsetenv("VCFG_TEST_DEBUG") _
+    core.unsetenv("VCFG_TEST_DB__HOST") _
+    core.unsetenv("VCFG_TEST_DB__PORT") _
+    core.unsetenv("VCFG_TEST_TAGS") _
+
+    assert(cfg.name == "env-service")
+    assert(cfg.debug == true)
+    assert(cfg.db.host == "10.0.0.5")
+    assert(cfg.db.port == 6432)
+    assert(cfg.tags.length == 3)
+    assert((cfg.tags.get(1) !!) == "beta")
+}
+
+test "loader: empty yaml document, set_value, and syntax error reporting" {
+    let loader = config.Loader.new()
+    loader.add_yaml("# only a comment\n") ! { assert(false) return }
+    loader.set_value("tags", json.from(Array[String]{ "x", "y" }))
+    let cfg = loader.load[AppLayerConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.tags.length == 2)
+    assert((cfg.tags.get(0) !!) == "x")
+    assert(loader.value()["tags"][1].string == "y")
+
+    let json_err = false
+    loader.add_json("{\n  \"bad\": \n}", "broken.json") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.source == "broken.json")
+        assert(E.line >= 2)
+        json_err = true
+    }
+    assert(json_err)
+
+    let toml_err = false
+    loader.add_toml("name = \"unclosed\n", "broken.toml") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.source == "broken.toml")
+        assert(E.line == 2)
+        toml_err = true
+    }
+    assert(toml_err)
+
+    let yaml_err = false
+    loader.add_yaml("a: [1, 2\n", "broken.yaml") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.source == "broken.yaml")
+        assert(E.line >= 1)
+        yaml_err = true
+    }
+    assert(yaml_err)
+}

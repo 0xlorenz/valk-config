@@ -1,0 +1,245 @@
+use config
+use valk.core
+use valk.fs
+
+test "dotenv: basic entries, comments, blank lines, CRLF, and BOM" {
+    let text = "\xef\xbb\xbf# leading comment\r\n\r\n   # indented comment\nHOST=localhost\r\nPORT = 8080\nEMPTY=\nEMPTY_SPACE=   # comment only\n"
+    let m = config.parse_dotenv(text) ! { println(E.message) assert(false) return }
+    assert(m.length == 4)
+    assert((m.get("HOST") !!) == "localhost")
+    assert((m.get("PORT") !!) == "8080")
+    assert((m.get("EMPTY") !!) == "")
+    assert((m.get("EMPTY_SPACE") !!) == "")
+}
+
+test "dotenv: export prefix and keys starting with export" {
+    let text = "
+        export APP_NAME=my-service
+        export\t  APP_ENV=production
+        export_dir=/var/data
+        export=literal
+    "
+    let m = config.parse_dotenv(text) ! { println(E.message) assert(false) return }
+    assert((m.get("APP_NAME") !!) == "my-service")
+    assert((m.get("APP_ENV") !!) == "production")
+    assert((m.get("export_dir") !!) == "/var/data")
+    assert((m.get("export") !!) == "literal")
+}
+
+test "dotenv: unquoted trimming and inline comments" {
+    let text = "
+        TRIMMED =   hello world   
+        WITH_COMMENT = value here   # trailing comment
+        TAB_COMMENT = value\t# tab comment
+        HASH_NO_SPACE=#ff00ff
+        HASH_AFTER_SPACE = # inline comment
+        URL_FRAG = https://example.com/page#section # real comment
+    "
+    let m = config.parse_dotenv(text) ! { println(E.message) assert(false) return }
+    assert((m.get("TRIMMED") !!) == "hello world")
+    assert((m.get("WITH_COMMENT") !!) == "value here")
+    assert((m.get("TAB_COMMENT") !!) == "value")
+    assert((m.get("HASH_NO_SPACE") !!) == "#ff00ff")
+    assert((m.get("HASH_AFTER_SPACE") !!) == "")
+    assert((m.get("URL_FRAG") !!) == "https://example.com/page#section")
+}
+
+test "dotenv: single-quoted literal values and multiline" {
+    let text = "
+        BASE=should-not-expand
+        LITERAL='  keep spaces # and hash  ' # comment after quote
+        NO_ESC='line1\\nline2\\t\\$BASE ${BASE}'
+        MULTI='first line
+second line
+third line'
+    "
+    let m = config.parse_dotenv(text) ! { println(E.message) assert(false) return }
+    assert((m.get("LITERAL") !!) == "  keep spaces # and hash  ")
+    assert((m.get("NO_ESC") !!) == "line1\\nline2\\t\\$BASE ${BASE}")
+    assert((m.get("MULTI") !!) == "first line\nsecond line\nthird line")
+}
+
+test "dotenv: double-quoted escapes and multiline" {
+    let text = "
+        ESCAPED=\"line1\\nline2\\r\\t\\\"quoted\\\" \\\\ end\" # trailing comment
+        KEEP_SPACES=\"  padded  \"
+        MULTI=\"alpha
+beta
+gamma\"
+    "
+    let m = config.parse_dotenv(text) ! { println(E.message) assert(false) return }
+    assert((m.get("ESCAPED") !!) == "line1\nline2\r\t\"quoted\" \\ end")
+    assert((m.get("KEEP_SPACES") !!) == "  padded  ")
+    assert((m.get("MULTI") !!) == "alpha\nbeta\ngamma")
+}
+
+test "dotenv: variable interpolation, defaults, escaping, and env fallback" {
+    core.setenv("VALK_CFG_DOTENV_EXT", "from-proc") ! { assert(false) return }
+    core.unsetenv("VALK_CFG_DOTENV_UNSET") ! { assert(false) return }
+
+    let text = "
+        HOST=db.internal
+        PORT=5432
+        EMPTY=
+        URL=postgres://${HOST}:${PORT}/app
+        QUOTED=\"url=${URL}&ext=${VALK_CFG_DOTENV_EXT}\"
+        UNSET_PLAIN=${VALK_CFG_DOTENV_UNSET}
+        DEF_UNSET=${VALK_CFG_DOTENV_UNSET:-fallback}
+        DEF_EMPTY=${EMPTY:-empty-fallback}
+        DEF_SET=${HOST:-ignored}
+        DASH_EMPTY=${EMPTY-should-stay-empty}
+        DASH_UNSET=${VALK_CFG_DOTENV_UNSET-used-when-unset}
+        NESTED=${VALK_CFG_DOTENV_UNSET:-${EMPTY:-deep-default}}
+        ESCAPED_Q=\"\\${HOST}\"
+        ESCAPED_U=\\${HOST}
+        SINGLE='${HOST}'
+    "
+    let m = config.parse_dotenv(text) ! {
+        core.unsetenv("VALK_CFG_DOTENV_EXT") _
+        println(E.message)
+        assert(false)
+        return
+    }
+    core.unsetenv("VALK_CFG_DOTENV_EXT") _
+
+    assert((m.get("URL") !!) == "postgres://db.internal:5432/app")
+    assert((m.get("QUOTED") !!) == "url=postgres://db.internal:5432/app&ext=from-proc")
+    assert((m.get("UNSET_PLAIN") !!) == "")
+    assert((m.get("DEF_UNSET") !!) == "fallback")
+    assert((m.get("DEF_EMPTY") !!) == "empty-fallback")
+    assert((m.get("DEF_SET") !!) == "db.internal")
+    assert((m.get("DASH_EMPTY") !!) == "")
+    assert((m.get("DASH_UNSET") !!) == "used-when-unset")
+    assert((m.get("NESTED") !!) == "deep-default")
+    assert((m.get("ESCAPED_Q") !!) == "${HOST}")
+    assert((m.get("ESCAPED_U") !!) == "${HOST}")
+    assert((m.get("SINGLE") !!) == "${HOST}")
+}
+
+test "dotenv: later entries override earlier entries and shadow process env" {
+    core.setenv("VALK_CFG_SHADOW", "from-proc") ! { assert(false) return }
+    let text = "
+        VALK_CFG_SHADOW=from-file
+        USED=${VALK_CFG_SHADOW}
+        DUP=first
+        DUP=second
+        AFTER=${DUP}
+    "
+    let m = config.parse_dotenv(text) ! {
+        core.unsetenv("VALK_CFG_SHADOW") _
+        println(E.message)
+        assert(false)
+        return
+    }
+    core.unsetenv("VALK_CFG_SHADOW") _
+    assert((m.get("USED") !!) == "from-file")
+    assert((m.get("DUP") !!) == "second")
+    assert((m.get("AFTER") !!) == "second")
+}
+
+test "dotenv: syntax errors report line numbers" {
+    // Missing '='
+    let err1 = false
+    config.parse_dotenv("OK=1\nNO_EQUALS_HERE\n") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 2)
+        err1 = true
+    }
+    assert(err1)
+
+    // Unclosed double quote
+    let err2 = false
+    config.parse_dotenv("A=1\nB=\"unclosed\nstill open") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 2)
+        err2 = true
+    }
+    assert(err2)
+
+    // Unclosed single quote
+    let err3 = false
+    config.parse_dotenv("A='unclosed") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 1)
+        err3 = true
+    }
+    assert(err3)
+
+    // Trailing characters after quoted value
+    let err4 = false
+    config.parse_dotenv("A=\"ok\" extra") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 1)
+        err4 = true
+    }
+    assert(err4)
+
+    // Unclosed interpolation
+    let err5 = false
+    config.parse_dotenv("A=${UNCLOSED") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 1)
+        err5 = true
+    }
+    assert(err5)
+
+    // Invalid empty key
+    let err6 = false
+    config.parse_dotenv("=value") ! {
+        assert(error_is(E.code, syntax))
+        assert(E.line == 1)
+        err6 = true
+    }
+    assert(err6)
+}
+
+test "dotenv: load_dotenv and load_dotenv_if_exists" {
+    let missing_map = config.load_dotenv_if_exists("/tmp/valk-config-definitely-missing-987654.env") ! {
+        assert(false)
+        return
+    }
+    assert(missing_map.length == 0)
+
+    let failed_missing = false
+    config.load_dotenv("/tmp/valk-config-definitely-missing-987654.env") ! {
+        assert(error_is(E.code, io))
+        failed_missing = true
+    }
+    assert(failed_missing)
+
+    let path = fs.create_temp_file("valk-cfg-", ".env") ! { assert(false) return }
+    fs.write(path, "VALK_CFG_EXISTING=from-file\nVALK_CFG_NEW=fresh-val\n") ! {
+        fs.delete_file(path) _
+        assert(false)
+        return
+    }
+
+    core.setenv("VALK_CFG_EXISTING", "keep-me") ! { fs.delete_file(path) _ assert(false) return }
+    core.unsetenv("VALK_CFG_NEW") ! { fs.delete_file(path) _ assert(false) return }
+
+    // Without override_existing: existing env var is kept, new one is set
+    let loaded = config.load_dotenv(path, false) ! {
+        fs.delete_file(path) _
+        core.unsetenv("VALK_CFG_EXISTING") _
+        core.unsetenv("VALK_CFG_NEW") _
+        assert(false)
+        return
+    }
+    assert(loaded.length == 2)
+    assert((core.getenv("VALK_CFG_EXISTING") !? "") == "keep-me")
+    assert((core.getenv("VALK_CFG_NEW") !? "") == "fresh-val")
+
+    // With override_existing: existing env var is replaced
+    let _ = config.load_dotenv_if_exists(path, true) ! {
+        fs.delete_file(path) _
+        core.unsetenv("VALK_CFG_EXISTING") _
+        core.unsetenv("VALK_CFG_NEW") _
+        assert(false)
+        return
+    }
+    assert((core.getenv("VALK_CFG_EXISTING") !? "") == "from-file")
+
+    fs.delete_file(path) _
+    core.unsetenv("VALK_CFG_EXISTING") _
+    core.unsetenv("VALK_CFG_NEW") _
+}

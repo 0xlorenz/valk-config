@@ -1,0 +1,471 @@
+use valk.core
+use valk.fs
+use valk.json
+use toml
+use yaml
+
+class EntryMeta {
+    source: String
+    layer: uint
+    coerce: bool
+    is_override: bool
+}
+
+struct EnvLookup {
+    found: bool
+    value: String
+    meta: EntryMeta
+}
+
+/// Layered configuration builder that merges JSON, TOML, YAML, `.env`, environment variables,
+/// and explicit overrides in priority order (later sources override earlier ones).
+///
+/// Nested objects/tables are deep-merged across layers so overriding a single nested key
+/// (such as `db.port` via an environment variable) preserves sibling keys from earlier files.
+///
+/// ```valk
+/// let loader = config.Loader.new()
+/// loader.add_file("config.toml") !>
+/// loader.add_dotenv_file(".env") !>
+/// loader.add_env("APP_")
+/// let cfg = loader.load[AppConfig]() !>
+/// ```
++ class Loader {
+    root: Map[json.Value] (.{})
+    meta: Map[EntryMeta] (.{})
+    env_values: Map[String] (.{})
+    env_meta: Map[EntryMeta] (.{})
+    next_layer: uint (1)
+
+    /// Creates an empty configuration loader.
+    + static fn new() Loader {
+        return Loader{}
+    }
+
+    fn bump_layer() uint {
+        let id = this.next_layer
+        this.next_layer++
+        return id
+    }
+
+    /// Parses JSON text and deep-merges it as the next configuration layer.
+    + fn add_json(text: String, source: String ("json")) SELF !Error {
+        let doc = json.decode(text) ! {
+            throw .syntax {
+                message: E.message
+                source: source
+                line: line_at_offset(text, E.at_index)
+            }
+        }
+        if !doc.is_object {
+            throw .type {
+                message: "Top-level JSON config must be an object"
+                source: source
+            }
+        }
+        let m = EntryMeta {
+            source: source
+            layer: this.bump_layer()
+            coerce: false
+            is_override: false
+        }
+        merge_object(this.root, doc.object, "", this.meta, m)
+        return this
+    }
+
+    /// Reads and merges a JSON configuration file.
+    ///
+    /// When `required` is `false` and the file does not exist, this is a no-op.
+    + fn add_json_file(path: String, required: bool (true)) SELF !Error {
+        let text = read_config_file(path, required) !>
+        if !isset(text) : return this
+        return this.add_json(text, path) !>
+    }
+
+    /// Parses TOML text and deep-merges it as the next configuration layer.
+    + fn add_toml(text: String, source: String ("toml")) SELF !Error {
+        let doc = toml.decode(text) ! {
+            throw .syntax {
+                message: E.message
+                source: source
+                line: E.line
+            }
+        }
+        if !doc.is_object {
+            throw .type {
+                message: "Top-level TOML config must be a table"
+                source: source
+            }
+        }
+        let m = EntryMeta {
+            source: source
+            layer: this.bump_layer()
+            coerce: false
+            is_override: false
+        }
+        merge_object(this.root, doc.object, "", this.meta, m)
+        return this
+    }
+
+    /// Reads and merges a TOML configuration file.
+    ///
+    /// When `required` is `false` and the file does not exist, this is a no-op.
+    + fn add_toml_file(path: String, required: bool (true)) SELF !Error {
+        let text = read_config_file(path, required) !>
+        if !isset(text) : return this
+        return this.add_toml(text, path) !>
+    }
+
+    /// Parses YAML text and deep-merges it as the next configuration layer.
+    ///
+    /// An empty or null YAML document is treated as an empty layer.
+    + fn add_yaml(text: String, source: String ("yaml")) SELF !Error {
+        let doc = yaml.decode(text) ! {
+            throw .syntax {
+                message: E.message
+                source: source
+                line: E.line
+            }
+        }
+        if doc.is_null : return this
+        if !doc.is_object {
+            throw .type {
+                message: "Top-level YAML config must be a mapping"
+                source: source
+            }
+        }
+        let m = EntryMeta {
+            source: source
+            layer: this.bump_layer()
+            coerce: false
+            is_override: false
+        }
+        merge_object(this.root, doc.object, "", this.meta, m)
+        return this
+    }
+
+    /// Reads and merges a YAML configuration file.
+    ///
+    /// When `required` is `false` and the file does not exist, this is a no-op.
+    + fn add_yaml_file(path: String, required: bool (true)) SELF !Error {
+        let text = read_config_file(path, required) !>
+        if !isset(text) : return this
+        return this.add_yaml(text, path) !>
+    }
+
+    /// Parses `.env` text and merges its entries as the next configuration layer.
+    ///
+    /// Every parsed key is also stored for `$tag(env: "KEY")` lookups. Keys matching `prefix`
+    /// are split on `separator` (default `"__"`) and lowercased into nested config paths.
+    + fn add_dotenv(text: String, prefix: String (""), separator: String ("__"), source: String (".env")) SELF !Error {
+        let values = parse_dotenv_with_source(text, source) !>
+        return this.add_env_map(values, prefix, separator, source)
+    }
+
+    /// Reads and merges a `.env` file as the next configuration layer.
+    ///
+    /// Defaults to optional (`required: false`), so a missing `.env` file is silently skipped.
+    + fn add_dotenv_file(path: String (".env"), required: bool (false), prefix: String (""), separator: String ("__")) SELF !Error {
+        let text = read_config_file(path, required) !>
+        if !isset(text) : return this
+        return this.add_dotenv(text, prefix, separator, path) !>
+    }
+
+    /// Reads and merges a configuration file, dispatching by extension.
+    ///
+    /// Supports `.json`, `.toml`, `.yaml`, `.yml`, `.env`, and `.env.*` files. Throws `.format`
+    /// for unrecognized extensions.
+    + fn add_file(path: String, required: bool (true)) SELF !Error {
+        let base = fs.basename(path).lower()
+        let ext = fs.extension(path).lower()
+        if ext == "json" : return this.add_json_file(path, required) !>
+        if ext == "toml" : return this.add_toml_file(path, required) !>
+        if ext == "yaml" || ext == "yml" : return this.add_yaml_file(path, required) !>
+        if ext == "env" || base == ".env" || base.starts_with(".env.") : return this.add_dotenv_file(path, required) !>
+        if !required && !fs.exists(path) : return this
+        throw .format {
+            message: "Unsupported config file format for '" + path + "'"
+            source: path
+        }
+    }
+
+    /// Reads process environment variables as the next configuration layer.
+    ///
+    /// Variables matching `prefix` (for example `"APP_"`) have the prefix stripped, are split by
+    /// `separator` (default `"__"`) into nested paths, and lowercased — so `APP_DB__PORT=5432`
+    /// sets `db.port`. All environment variables are also captured for `$tag(env: "VAR")` fields.
+    + fn add_env(prefix: String (""), separator: String ("__")) SELF {
+        return this.add_env_map(core.env_vars(), prefix, separator, "env")
+    }
+
+    /// Adds a map of environment-style variables as the next configuration layer.
+    ///
+    /// Behaves like `add_env` without reading the global process environment.
+    + fn add_env_map(values: Map[String], prefix: String (""), separator: String ("__"), source: String ("env")) SELF {
+        let layer = this.bump_layer()
+        each values as val, key {
+            let entry_source = source + ":" + key
+            let env_m = EntryMeta {
+                source: entry_source
+                layer: layer
+                coerce: true
+                is_override: false
+            }
+            this.env_values.set(key, val)
+            this.env_meta.set(key, env_m)
+
+            if !prefix.is_empty() && !key.starts_with(prefix) : continue
+            let rest = prefix.is_empty() ? key : key.range(prefix.bytes, key.bytes - prefix.bytes)
+            if rest.is_empty() : continue
+
+            let segments = split_env_segments(rest, separator)
+            if segments.length == 0 : continue
+            set_path_value(this.root, segments, json.new_string(val), this.meta, env_m)
+        }
+        return this
+    }
+
+    /// Merges a map of string overrides (for example from CLI flags) as the next layer.
+    ///
+    /// Keys are split by `separator` (default `"."`) into nested paths unless `separator` is empty.
+    + fn add_map(values: Map[String], separator: String (".")) SELF {
+        let layer = this.bump_layer()
+        let m = EntryMeta {
+            source: "override"
+            layer: layer
+            coerce: true
+            is_override: true
+        }
+        each values as val, key {
+            let segments = split_key_segments(key, separator)
+            if segments.length == 0 : continue
+            set_path_value(this.root, segments, json.new_string(val), this.meta, m)
+        }
+        return this
+    }
+
+    /// Sets a single string override at dotted path `key` (such as `"db.port"`).
+    + fn set(key: String, value: String) SELF {
+        let segments = split_key_segments(key, ".")
+        if segments.length == 0 : return this
+        let m = EntryMeta {
+            source: "override"
+            layer: this.bump_layer()
+            coerce: true
+            is_override: true
+        }
+        set_path_value(this.root, segments, json.new_string(value), this.meta, m)
+        return this
+    }
+
+    /// Sets a typed `json.Value` override at dotted path `key`.
+    + fn set_value(key: String, value: json.Value) SELF {
+        let segments = split_key_segments(key, ".")
+        if segments.length == 0 : return this
+        let m = EntryMeta {
+            source: "override"
+            layer: this.bump_layer()
+            coerce: false
+            is_override: true
+        }
+        set_path_value(this.root, segments, value, this.meta, m)
+        return this
+    }
+
+    /// Returns the merged configuration tree as a `json.Value`.
+    + fn value() json.Value {
+        return json.new_object(this.root)
+    }
+
+    /// Returns the source label that last wrote `path`, or `null` when absent.
+    + fn source_of(path: String) ?String {
+        let m = this.meta.get(path) ! {
+            let norm = normalize_key(path)
+            each this.meta as entry, k {
+                if normalize_key(k) == norm : return entry.source
+            }
+            return null
+        }
+        return m.source
+    }
+
+    /// Decodes the merged configuration into a class or struct `T`.
+    + fn load[T]() T !Error {
+        return value_to[T](this, json.new_object(this.root), "", "", null, false) !>
+    }
+
+    fn resolve_env_tag(env_name: String, has_tree: bool, tree_meta: ?EntryMeta) EnvLookup {
+        let val = this.env_values.get(env_name) ! {
+            let proc_val = core.getenv(env_name) ! {
+                return EnvLookup {
+                    found: false
+                    value: ""
+                    meta: EntryMeta { source: "", layer: 0, coerce: true, is_override: false }
+                }
+            }
+            if has_tree && isset(tree_meta) && tree_meta.is_override {
+                return EnvLookup {
+                    found: false
+                    value: ""
+                    meta: EntryMeta { source: "", layer: 0, coerce: true, is_override: false }
+                }
+            }
+            return EnvLookup {
+                found: true
+                value: proc_val
+                meta: EntryMeta {
+                    source: "env:" + env_name
+                    layer: this.next_layer
+                    coerce: true
+                    is_override: false
+                }
+            }
+        }
+        let em = this.env_meta.get(env_name) !? EntryMeta {
+            source: "env:" + env_name
+            layer: this.next_layer
+            coerce: true
+            is_override: false
+        }
+        if has_tree && isset(tree_meta) && tree_meta.layer > em.layer {
+            return EnvLookup {
+                found: false
+                value: ""
+                meta: em
+            }
+        }
+        return EnvLookup {
+            found: true
+            value: val
+            meta: em
+        }
+    }
+}
+
+/// Loads a single configuration file (`.json`, `.toml`, `.yaml`, `.yml`, or `.env`) into `T`.
++ fn load_file[T](path: String) T !Error {
+    let loader = Loader.new()
+    loader.add_file(path, true) !>
+    return loader.load[T]() !>
+}
+
+/// Loads configuration directly from process environment variables into `T`.
++ fn load_env[T](prefix: String (""), separator: String ("__")) T !Error {
+    let loader = Loader.new()
+    loader.add_env(prefix, separator)
+    return loader.load[T]() !>
+}
+
+fn read_config_file(path: String, required: bool) ?String !Error {
+    if !fs.exists(path) {
+        if !required : return null
+        throw .io {
+            message: "Config file not found: '" + path + "'"
+            source: path
+        }
+    }
+    let text = fs.read(path) ! {
+        throw .io {
+            message: "Cannot read config file '" + path + "'"
+            source: path
+        }
+    }
+    return text
+}
+
+fn merge_object(target: Map[json.Value], incoming: Map[json.Value], prefix: String, meta_map: Map[EntryMeta], meta: EntryMeta) {
+    each incoming as val, key {
+        let existing_key = find_matching_key(target, key) ?? key
+        let full_path = prefix.is_empty() ? existing_key : prefix + "." + existing_key
+        if val.is_object {
+            let cur = target.get(existing_key) !? null
+            if cur.is_object {
+                meta_map.set(full_path, meta)
+                merge_object(cur.object, val.object, full_path, meta_map, meta)
+                continue
+            }
+            let fresh = Map[json.Value]{}
+            target.set(existing_key, json.new_object(fresh))
+            meta_map.set(full_path, meta)
+            merge_object(fresh, val.object, full_path, meta_map, meta)
+            continue
+        }
+        target.set(existing_key, val)
+        meta_map.set(full_path, meta)
+    }
+}
+
+fn set_path_value(root: Map[json.Value], segments: Array[String], val: json.Value, meta_map: Map[EntryMeta], meta: EntryMeta) {
+    let cur = root
+    let path = ""
+    let last = segments.length - 1
+    each segments as seg, i {
+        let key = find_matching_key(cur, seg) ?? seg
+        path = path.is_empty() ? key : path + "." + key
+        if i == last {
+            cur.set(key, val)
+            meta_map.set(path, meta)
+            return
+        }
+        let existing = cur.get(key) !? null
+        if existing.is_object {
+            cur = existing.object
+        } else {
+            let next_map = Map[json.Value]{}
+            cur.set(key, json.new_object(next_map))
+            meta_map.set(path, meta)
+            cur = next_map
+        }
+    }
+}
+
+fn split_env_segments(rest: String, separator: String) Array[String] {
+    let out = Array[String]{}
+    if separator.is_empty() {
+        let lower = rest.lower()
+        if !lower.is_empty() : out.append(lower)
+        return out
+    }
+    let parts = rest.split(separator)
+    each parts as part {
+        let lower = part.lower()
+        if !lower.is_empty() : out.append(lower)
+    }
+    return out
+}
+
+fn split_key_segments(key: String, separator: String) Array[String] {
+    let out = Array[String]{}
+    if key.is_empty() : return out
+    if separator.is_empty() {
+        out.append(key)
+        return out
+    }
+    let parts = key.split(separator)
+    each parts as part {
+        if !part.is_empty() : out.append(part)
+    }
+    return out
+}
+
+fn find_matching_key(map: Map[json.Value], wanted: String) ?String {
+    if map.has(wanted) : return wanted
+    let norm = normalize_key(wanted)
+    each map as _, k {
+        if normalize_key(k) == norm : return k
+    }
+    return null
+}
+
+fn normalize_key(key: String) String {
+    let out = ByteBuffer.new(key.bytes)
+    let i: uint = 0
+    while i < key.bytes {
+        let ch = key[i]
+        if ch >= 'A' && ch <= 'Z' : out.write_byte(ch + 32)
+        else if ch == '-' : out.write_byte('_')
+        else : out.write_byte(ch)
+        i++
+    }
+    return out.to_string()
+}
