@@ -141,8 +141,9 @@ test "dotenv: syntax errors report line numbers" {
     // Missing '='
     let err1 = false
     config.parse_dotenv("OK=1\nNO_EQUALS_HERE\n") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 2)
+        assert(E.to_string() == E.message)
         err1 = true
     }
     assert(err1)
@@ -150,7 +151,7 @@ test "dotenv: syntax errors report line numbers" {
     // Unclosed double quote
     let err2 = false
     config.parse_dotenv("A=1\nB=\"unclosed\nstill open") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 2)
         err2 = true
     }
@@ -159,7 +160,7 @@ test "dotenv: syntax errors report line numbers" {
     // Unclosed single quote
     let err3 = false
     config.parse_dotenv("A='unclosed") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 1)
         err3 = true
     }
@@ -168,7 +169,7 @@ test "dotenv: syntax errors report line numbers" {
     // Trailing characters after quoted value
     let err4 = false
     config.parse_dotenv("A=\"ok\" extra") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 1)
         err4 = true
     }
@@ -177,7 +178,7 @@ test "dotenv: syntax errors report line numbers" {
     // Unclosed interpolation
     let err5 = false
     config.parse_dotenv("A=${UNCLOSED") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 1)
         err5 = true
     }
@@ -186,7 +187,7 @@ test "dotenv: syntax errors report line numbers" {
     // Invalid empty key
     let err6 = false
     config.parse_dotenv("=value") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.line == 1)
         err6 = true
     }
@@ -202,7 +203,7 @@ test "dotenv: load_dotenv and load_dotenv_if_exists" {
 
     let failed_missing = false
     config.load_dotenv("/tmp/valk-config-definitely-missing-987654.env") ! {
-        assert(error_is(E.code, io))
+        assert(E is .io)
         failed_missing = true
     }
     assert(failed_missing)

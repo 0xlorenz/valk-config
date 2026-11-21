@@ -1,15 +1,60 @@
 /// Thrown when loading, parsing, or decoding configuration fails.
 ///
-/// - `io`: a required file could not be read, or updating an environment variable failed.
-/// - `syntax`: a configuration file or `.env` input could not be parsed.
-/// - `format`: a file extension is not recognized by `Loader.add_file`.
-/// - `missing`: a required configuration field is absent or empty.
-/// - `type`: a configuration value cannot be converted to the target field's type.
-+ error Error (io, syntax, format, missing, type) payload {
-    message: String
-    path: String ("")
-    source: String ("")
-    line: uint (0)
+/// - `io(message, path, source)`: a required file could not be read, or updating an environment
+///   variable failed.
+/// - `syntax(message, source, line)`: a configuration file or `.env` input could not be parsed.
+/// - `format(message, source)`: a file extension is not recognized by `Loader.add_file`.
+/// - `missing(message, path, source)`: a required configuration field is absent or empty.
+/// - `type(message, path, source)`: a configuration value cannot be converted to the target
+///   field's type.
+///
+/// `path`, `source`, and `line` default to `""` / `0` on variants where they do not apply.
++ union Error {
+    io(String, String, String)
+    syntax(String, String, uint)
+    format(String, String)
+    missing(String, String, String)
+    type(String, String, String)
+
+    + get message: String {
+        return match this : String {
+            .io(msg, _, _) => msg
+            .syntax(msg, _, _) => msg
+            .format(msg, _) => msg
+            .missing(msg, _, _) => msg
+            .type(msg, _, _) => msg
+        }
+    }
+
+    + get path: String {
+        return match this : String {
+            .io(_, p, _) => p
+            .missing(_, p, _) => p
+            .type(_, p, _) => p
+            default => ""
+        }
+    }
+
+    + get source: String {
+        return match this : String {
+            .io(_, _, src) => src
+            .syntax(_, src, _) => src
+            .format(_, src) => src
+            .missing(_, _, src) => src
+            .type(_, _, src) => src
+        }
+    }
+
+    + get line: uint {
+        return match this : uint {
+            .syntax(_, _, ln) => ln
+            default => 0
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
 }
 
 fn format_path_source(path: String, source: String) String {

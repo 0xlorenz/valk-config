@@ -168,7 +168,7 @@ test "loader: add_file dispatches json, toml, yaml, yml, and .env files" {
     // Unsupported format throws .format
     let got_format_err = false
     loader.add_file(unknown_path) ! {
-        assert(error_is(E.code, format))
+        assert(E is .format)
         got_format_err = true
     }
     assert(got_format_err)
@@ -176,7 +176,7 @@ test "loader: add_file dispatches json, toml, yaml, yml, and .env files" {
     // Missing required file throws .io
     let got_io_err = false
     loader.add_file(fs.add(dir, "does-not-exist.yaml"), true) ! {
-        assert(error_is(E.code, io))
+        assert(E is .io)
         got_io_err = true
     }
     assert(got_io_err)
@@ -227,7 +227,7 @@ test "loader: empty yaml document, set_value, and syntax error reporting" {
 
     let json_err = false
     loader.add_json("{\n  \"bad\": \n}", "broken.json") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.source == "broken.json")
         assert(E.line >= 2)
         json_err = true
@@ -236,7 +236,7 @@ test "loader: empty yaml document, set_value, and syntax error reporting" {
 
     let toml_err = false
     loader.add_toml("name = \"unclosed\n", "broken.toml") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.source == "broken.toml")
         assert(E.line == 2)
         toml_err = true
@@ -245,7 +245,7 @@ test "loader: empty yaml document, set_value, and syntax error reporting" {
 
     let yaml_err = false
     loader.add_yaml("a: [1, 2\n", "broken.yaml") ! {
-        assert(error_is(E.code, syntax))
+        assert(E is .syntax)
         assert(E.source == "broken.yaml")
         assert(E.line >= 1)
         yaml_err = true

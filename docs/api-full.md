@@ -7,23 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when loading, parsing, or decoding configuration fails.
-+ error Error (io, syntax, format, missing, type) payload { message: String, path: String (""), source: String (""), line: uint (0) }
-```
-
-### Error
-
-Thrown when loading, parsing, or decoding configuration fails.
-
-- `io`: a required file could not be read, or updating an environment variable failed.
-- `syntax`: a configuration file or `.env` input could not be parsed.
-- `format`: a file extension is not recognized by `Loader.add_file`.
-- `missing`: a required configuration field is absent or empty.
-- `type`: a configuration value cannot be converted to the target field's type.
-
 ## Functions for 'main'
 
 ```js
@@ -86,6 +69,37 @@ Safe to log or print when inspecting loaded configuration.
 Converts `data` into a `json.Value` with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
 
 ## Classes for 'main'
+
+```js
+// Thrown when loading, parsing, or decoding configuration fails.
++ union Error {
+    io(String, String, String)
+    syntax(String, String, uint)
+    format(String, String)
+    missing(String, String, String)
+    type(String, String, String)
+
+    + get line: uint
+    + get message: String
+    + get path: String
+    + get source: String
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when loading, parsing, or decoding configuration fails.
+
+- `io(message, path, source)`: a required file could not be read, or updating an environment
+  variable failed.
+- `syntax(message, source, line)`: a configuration file or `.env` input could not be parsed.
+- `format(message, source)`: a file extension is not recognized by `Loader.add_file`.
+- `missing(message, path, source)`: a required configuration field is absent or empty.
+- `type(message, path, source)`: a configuration value cannot be converted to the target
+  field's type.
+
+`path`, `source`, and `line` default to `""` / `0` on variants where they do not apply.
 
 ```js
 // Layered configuration builder that merges JSON, TOML, YAML, `.env`, environment variables, and explicit overrides in priority order (later sources override earlier ones).

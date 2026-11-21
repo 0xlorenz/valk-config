@@ -2,7 +2,7 @@
 
 `.env` parsing/loading and layered typed configuration (JSON, TOML, YAML, `.env`, environment variables, and overrides) into `$tag`-annotated classes and structs for [Valk](https://valk-lang.dev).
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 
@@ -104,7 +104,18 @@ Strings coming from environment variables, `.env`, `add_map`, and `set` coerce a
 
 ## Errors
 
-`Error` reports `.io`, `.syntax`, `.format`, `.missing`, or `.type` with `message`, `path` (e.g. `"db.port"`), `source` (e.g. `"env:APP_DB__PORT"`), and `line` (for syntax errors).
+`config.Error` is a tagged union with variants `.io(message, path, source)`, `.syntax(message, source, line)`, `.format(message, source)`, `.missing(message, path, source)`, and `.type(message, path, source)`, with `E.message`, `E.path`, `E.source`, `E.line`, and `E.to_string()` getters:
+
+```rust
+let cfg = loader.load[AppConfig]() ! {
+    match E {
+        .missing(msg, path, _) => println("missing " + path + ": " + msg)
+        .type(msg, path, src) => println("invalid " + path + " (" + src + "): " + msg)
+        default => println(E.message)
+    }
+    return
+}
+```
 
 ## Development
 

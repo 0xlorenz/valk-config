@@ -7,13 +7,6 @@ Namespaces: [main](#main)
 
 # main
 
-## Errors for 'main'
-
-```js
-// Thrown when loading, parsing, or decoding configuration fails.
-+ error Error (io, syntax, format, missing, type) payload { message: String, path: String (""), source: String (""), line: uint (0) }
-```
-
 ## Functions for 'main'
 
 ```js
@@ -34,6 +27,23 @@ Namespaces: [main](#main)
 ```
 
 ## Classes for 'main'
+
+```js
+// Thrown when loading, parsing, or decoding configuration fails.
++ union Error {
+    io(String, String, String)
+    syntax(String, String, uint)
+    format(String, String)
+    missing(String, String, String)
+    type(String, String, String)
+
+    + get line: uint
+    + get message: String
+    + get path: String
+    + get source: String
+    + fn to_string() String
+}
+```
 
 ```js
 // Layered configuration builder that merges JSON, TOML, YAML, `.env`, environment variables, and explicit overrides in priority order (later sources override earlier ones).

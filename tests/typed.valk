@@ -261,7 +261,7 @@ test "typed: $tag(required) enforces presence and non-empty values" {
     l1.set("retries", "0")
     let failed_missing = false
     l1.load[RequiredZeroConfig]() ! {
-        assert(error_is(E.code, missing))
+        assert(E is .missing)
         assert(E.path == "token")
         failed_missing = true
     }
@@ -274,7 +274,7 @@ test "typed: $tag(required) enforces presence and non-empty values" {
     l2.set("token", "")
     let failed_empty = false
     l2.load[RequiredZeroConfig]() ! {
-        assert(error_is(E.code, missing))
+        assert(E is .missing)
         assert(E.path == "token")
         assert(E.source == "override")
         failed_empty = true
@@ -298,7 +298,7 @@ test "typed: $tag(required) enforces presence and non-empty values" {
     l4.set("allowed_origins", "")
     let failed_arr = false
     l4.load[EnvTagApp]() ! {
-        assert(error_is(E.code, missing))
+        assert(E is .missing)
         assert(E.path == "allowed_origins")
         failed_arr = true
     }
@@ -311,7 +311,7 @@ test "typed: error messages report exact path, source, and redact secrets" {
     l1.add_env_map(Map[String]{ "APP_U8_VAL" => "999" }, "APP_", "__")
     let got_range_err = false
     l1.load[CoerceConfig]() ! {
-        assert(error_is(E.code, type))
+        assert(E is .type)
         assert(E.path == "u8_val")
         assert(E.source == "env:APP_U8_VAL")
         assert(E.message.contains("u8_val"))
@@ -329,7 +329,7 @@ test "typed: error messages report exact path, source, and redact secrets" {
     l2.add_env_map(Map[String]{ "APP_AUTH__PIN" => "my-leaked-secret-pin" }, "APP_", "__")
     let got_secret_err = false
     l2.load[EnvTagApp]() ! {
-        assert(error_is(E.code, type))
+        assert(E is .type)
         assert(E.path == "auth.pin")
         assert(E.source == "env:APP_AUTH__PIN")
         assert(E.message.contains("auth.pin"))
@@ -345,7 +345,7 @@ test "typed: error messages report exact path, source, and redact secrets" {
     l3.set("flag_true", "maybe")
     let got_bool_err = false
     l3.load[CoerceConfig]() ! {
-        assert(error_is(E.code, type))
+        assert(E is .type)
         assert(E.path == "flag_true")
         assert(E.source == "override")
         got_bool_err = true
@@ -357,7 +357,7 @@ test "typed: error messages report exact path, source, and redact secrets" {
     l4.add_json("{\"u8_val\": \"42\"}", "strict.json") ! { assert(false) return }
     let got_strict_err = false
     l4.load[CoerceConfig]() ! {
-        assert(error_is(E.code, type))
+        assert(E is .type)
         assert(E.path == "u8_val")
         assert(E.source == "strict.json")
         got_strict_err = true
@@ -369,7 +369,7 @@ test "typed: error messages report exact path, source, and redact secrets" {
     l5.set("f32_val", "1e40")
     let got_f32_err = false
     l5.load[CoerceConfig]() ! {
-        assert(error_is(E.code, type))
+        assert(E is .type)
         assert(E.path == "f32_val")
         got_f32_err = true
     }

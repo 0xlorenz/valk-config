@@ -13,18 +13,10 @@ fn meta_coerce(meta: ?EntryMeta) bool {
 fn throw_type_error(path: String, source: String, expected: String, actual: json.Value, secret: bool) !Error {
     let where = format_path_source(path, source)
     if secret {
-        throw .type {
-            message: where + " should be " + expected + " (value redacted)"
-            path: path
-            source: source
-        }
+        throw .type(where + " should be " + expected + " (value redacted)", path, source)
     }
     let got = actual.is_string ? "\"" + actual.string + "\"" : actual.string
-    throw .type {
-        message: where + " should be " + expected + ", got " + got
-        path: path
-        source: source
-    }
+    throw .type(where + " should be " + expected + ", got " + got, path, source)
 }
 
 fn parse_bool_string(text: String) ?bool {
@@ -201,44 +193,29 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
 
             if !has_val {
                 #if prop.$has_tag("required")
-                throw .missing {
-                    message: format_path_source(field_path, "") + " is required"
-                    path: field_path
-                }
+                throw .missing(format_path_source(field_path, "") + " is required", field_path, "")
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
                 return prop.$default_value
                 #elif prop.$type.$is_structural && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
                 return value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret) !>
                 #else
-                throw .missing {
-                    message: format_path_source(field_path, "") + " is missing"
-                    path: field_path
-                }
+                throw .missing(format_path_source(field_path, "") + " is missing", field_path, "")
                 #end
             }
 
             #if prop.$has_tag("required")
             if field_val.is_null {
-                throw .missing {
-                    message: format_path_source(field_path, meta_source(field_meta)) + " is required"
-                    path: field_path
-                    source: meta_source(field_meta)
-                }
+                let src = meta_source(field_meta)
+                throw .missing(format_path_source(field_path, src) + " is required", field_path, src)
             }
             if field_val.is_string && field_val.string.is_empty() {
-                throw .missing {
-                    message: format_path_source(field_path, meta_source(field_meta)) + " is required and cannot be empty"
-                    path: field_path
-                    source: meta_source(field_meta)
-                }
+                let src = meta_source(field_meta)
+                throw .missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src)
             }
             let decoded = value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret) !>
             if is_empty_collection(decoded) {
-                throw .missing {
-                    message: format_path_source(field_path, meta_source(field_meta)) + " is required and cannot be empty"
-                    path: field_path
-                    source: meta_source(field_meta)
-                }
+                let src = meta_source(field_meta)
+                throw .missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src)
             }
             return decoded
             #else
@@ -246,11 +223,8 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
                 #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
                 return prop.$default_value
                 #else
-                throw .missing {
-                    message: format_path_source(field_path, meta_source(field_meta)) + " is missing"
-                    path: field_path
-                    source: meta_source(field_meta)
-                }
+                let src = meta_source(field_meta)
+                throw .missing(format_path_source(field_path, src) + " is missing", field_path, src)
                 #end
             }
             return value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret) !>
@@ -411,11 +385,8 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
             let item_meta = loader.meta.get(item_meta_path) !? meta
             let number = key.to_number[CONFIG_KEY]() ! {
-                throw .type {
-                    message: format_path_source(item_path, meta_source(item_meta)) + " should have an integer key"
-                    path: item_path
-                    source: meta_source(item_meta)
-                }
+                let src = meta_source(item_meta)
+                throw .type(format_path_source(item_path, src) + " should have an integer key", item_path, src)
             }
             result.set(number, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret) !>)
         }

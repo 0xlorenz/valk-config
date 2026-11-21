@@ -51,17 +51,10 @@ struct EnvLookup {
     /// Parses JSON text and deep-merges it as the next configuration layer.
     + fn add_json(text: String, source: String ("json")) SELF !Error {
         let doc = json.decode(text) ! {
-            throw .syntax {
-                message: E.message
-                source: source
-                line: line_at_offset(text, E.at_index)
-            }
+            throw .syntax(E.message, source, line_at_offset(text, E.at_index))
         }
         if !doc.is_object {
-            throw .type {
-                message: "Top-level JSON config must be an object"
-                source: source
-            }
+            throw .type("Top-level JSON config must be an object", "", source)
         }
         let m = EntryMeta {
             source: source
@@ -85,17 +78,10 @@ struct EnvLookup {
     /// Parses TOML text and deep-merges it as the next configuration layer.
     + fn add_toml(text: String, source: String ("toml")) SELF !Error {
         let doc = toml.decode(text) ! {
-            throw .syntax {
-                message: E.message
-                source: source
-                line: E.line
-            }
+            throw .syntax(E.message, source, E.line)
         }
         if !doc.is_object {
-            throw .type {
-                message: "Top-level TOML config must be a table"
-                source: source
-            }
+            throw .type("Top-level TOML config must be a table", "", source)
         }
         let m = EntryMeta {
             source: source
@@ -121,18 +107,11 @@ struct EnvLookup {
     /// An empty or null YAML document is treated as an empty layer.
     + fn add_yaml(text: String, source: String ("yaml")) SELF !Error {
         let doc = yaml.decode(text) ! {
-            throw .syntax {
-                message: E.message
-                source: source
-                line: E.line
-            }
+            throw .syntax(E.message, source, E.line)
         }
         if doc.is_null : return this
         if !doc.is_object {
-            throw .type {
-                message: "Top-level YAML config must be a mapping"
-                source: source
-            }
+            throw .type("Top-level YAML config must be a mapping", "", source)
         }
         let m = EntryMeta {
             source: source
@@ -183,10 +162,7 @@ struct EnvLookup {
         if ext == "yaml" || ext == "yml" : return this.add_yaml_file(path, required) !>
         if ext == "env" || base == ".env" || base.starts_with(".env.") : return this.add_dotenv_file(path, required) !>
         if !required && !fs.exists(path) : return this
-        throw .format {
-            message: "Unsupported config file format for '" + path + "'"
-            source: path
-        }
+        throw .format("Unsupported config file format for '" + path + "'", path)
     }
 
     /// Reads process environment variables as the next configuration layer.
@@ -359,16 +335,10 @@ struct EnvLookup {
 fn read_config_file(path: String, required: bool) ?String !Error {
     if !fs.exists(path) {
         if !required : return null
-        throw .io {
-            message: "Config file not found: '" + path + "'"
-            source: path
-        }
+        throw .io("Config file not found: '" + path + "'", "", path)
     }
     let text = fs.read(path) ! {
-        throw .io {
-            message: "Cannot read config file '" + path + "'"
-            source: path
-        }
+        throw .io("Cannot read config file '" + path + "'", "", path)
     }
     return text
 }
