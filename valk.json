@@ -8,13 +8,13 @@
     },
     "dependencies": {
         "toml": {
-            "src": "github.com/zikue/valk-toml",
+            "src": "github.com/0xlorenz/valk-toml",
             "version": "0.4.x",
             "current": "0.4.0",
             "current_hash": "26900d31faed7eb2e74a8d3976e7c02ccdc822f3"
         },
         "yaml": {
-            "src": "github.com/zikue/valk-yaml",
+            "src": "github.com/0xlorenz/valk-yaml",
             "version": "0.3.x",
             "current": "0.3.0",
             "current_hash": "23ed7701db749bb854b9a679fc8b9d6c6945f15c"
