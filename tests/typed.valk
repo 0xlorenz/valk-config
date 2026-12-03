@@ -1,6 +1,9 @@
 use config
 use valk.core
+use valk.io
 use valk.json
+use valk.time
+use valk.url
 
 enum LogLevel : int {
     debug (1)
@@ -399,4 +402,426 @@ test "typed: custom from_json_value and arrays of nested objects" {
 
     let debug = config.redact_debug(cfg)
     assert(debug.contains("\"primary\":\"EP:edge-1\""))
+}
+
+enum RunMode : String {
+    dev ("development")
+    staging ("staging")
+    prod ("production")
+}
+
+class EnumAppConfig {
+    level: LogLevel (LogLevel.info)
+    mode: RunMode (RunMode.dev)
+}
+
+class StrictDbConfig {
+    host: String ("localhost")
+    port: uint (5432)
+}
+
+class StrictAppConfig {
+    name: String $tag(required)
+    port: uint (8080)
+    db: StrictDbConfig
+    workers: Array[WorkerNode] (.{})
+    labels: Map[String] (.{})
+    internal: String ("x") $tag(config: "-")
+}
+
+union CustomValError {
+    invalid(String)
+
+    + fn to_string() String {
+        return match this : String {
+            .invalid(msg) => msg
+        }
+    }
+}
+
+class ValidatedRange {
+    min_conn: uint (1)
+    max_conn: uint (10)
+
+    + fn validate() !CustomValError {
+        if this.min_conn > this.max_conn {
+            throw .invalid("min_conn cannot exceed max_conn")
+        }
+    }
+}
+
+class ValidatedRoot {
+    pool: ValidatedRange
+    name: String ("ok")
+
+    + fn validate() !config.Error {
+        if this.name == "forbidden" {
+            throw .type("name cannot be 'forbidden'", "name", "validate")
+        }
+    }
+}
+
+class PortRange {
+    start: uint
+    end: uint
+
+    + fn to_json_string() String {
+        return "" + this.start + "-" + this.end
+    }
+
+    + static fn from_config_string(text: String) PortRange !CustomValError {
+        let parts = text.split("-")
+        if parts.length != 2 : throw .invalid("expected START-END format")
+        let s = (parts.get(0) !!).trim().to_uint() ! throw .invalid("invalid start port")
+        let e = (parts.get(1) !!).trim().to_uint() ! throw .invalid("invalid end port")
+        if s > e : throw .invalid("start port must be <= end port")
+        return PortRange { start: s, end: e }
+    }
+}
+
+class StdlibTypesConfig {
+    timeout: time.Duration (time.Duration.of_seconds(10))
+    idle: time.Duration (time.Duration.of_ms(500))
+    started_at: ?time.DateTime (null)
+    endpoint: ?url.Url (null)
+    secret_url: ?url.Url (null) $tag(secret)
+    ports: ?PortRange (null)
+    secret_ports: ?PortRange (null) $tag(secret)
+}
+
+class IntMapConfig {
+    by_code: HashMap[int, String] (.{})
+    flat_codes: FlatMap[int, uint] (.{})
+    omit_note: String ("default-note") $tag(omitempty)
+    omit_num: int (42) $tag(omitempty)
+}
+
+class CycleNode {
+    name: String ("root")
+    token: String ("super-secret-cycle") $tag(secret)
+    next: ?CycleNode (null)
+}
+
+class TypedCountingWriter is io.Writer {
+    buf: ByteBuffer (.new(64))
+    writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        return this.buf.write(data)
+    }
+}
+
+test "typed: string enums and integer enum variant-name decoding" {
+    // Integer enum by variant name (exact & case-insensitive) and string enum by value & variant name
+    let l1 = config.Loader.new()
+    l1.add_toml("level = \"warn\"\nmode = \"production\"\n") ! { assert(false) return }
+    let c1 = l1.load[EnumAppConfig]() ! { println(E.message) assert(false) return }
+    assert(c1.level == LogLevel.warn)
+    assert(c1.mode == RunMode.prod)
+
+    // Case-insensitive integer enum variant name + string enum variant name
+    let l2 = config.Loader.new()
+    l2.add_env_map(Map[String]{
+        "APP_LEVEL" => "ERROR"
+        "APP_MODE" => "dev"
+    }, "APP_", "__")
+    let c2 = l2.load[EnumAppConfig]() ! { println(E.message) assert(false) return }
+    assert(c2.level == LogLevel.error)
+    assert(c2.mode == RunMode.dev)
+
+    // Strict JSON rejects numeric string for integer enum, while integer works
+    let l3 = config.Loader.new()
+    l3.add_json("{\"level\": \"3\"}") ! { assert(false) return }
+    let strict_num_str_err = false
+    l3.load[EnumAppConfig]() ! { assert(E is .type) strict_num_str_err = true }
+    assert(strict_num_str_err)
+
+    // Invalid string enum value fails
+    let l4 = config.Loader.new()
+    l4.set("mode", "invalid-mode")
+    let bad_str_enum = false
+    l4.load[EnumAppConfig]() ! { assert(E is .type) bad_str_enum = true }
+    assert(bad_str_enum)
+
+    // redact_debug formats int enum as int and string enum as string
+    let dbg = config.redact_debug(c1)
+    assert(dbg.contains("\"level\":3"))
+    assert(dbg.contains("\"mode\":\"production\""))
+}
+
+test "typed: load_strict, unknown_keys, multi-error validate, and user validate() hook" {
+    // Unknown keys at top-level, nested struct, array item, and skipped field; Map keys allowed
+    let l1 = config.Loader.new()
+    l1.add_json("{
+        \"name\": \"svc\",
+        \"extra_top\": 1,
+        \"internal\": \"should-be-unknown\",
+        \"db\": { \"host\": \"h\", \"prot\": 5432 },
+        \"workers\": [{ \"name\": \"w1\", \"typo\": true }],
+        \"labels\": { \"any_key\": \"ok\", \"another-key\": \"ok\" }
+    }", "app.json") ! { assert(false) return }
+
+    let unk = l1.unknown_keys[StrictAppConfig]()
+    assert(unk.length == 4)
+    assert(unk.contains("db.prot"))
+    assert(unk.contains("extra_top"))
+    assert(unk.contains("internal"))
+    assert(unk.contains("workers[0].typo"))
+
+    let strict_err = false
+    l1.load_strict[StrictAppConfig]() ! {
+        assert(E is .type)
+        assert(E.path == "db.prot")
+        assert(E.source == "app.json")
+        strict_err = true
+    }
+    assert(strict_err)
+
+    // Multi-error validate collects ALL errors at once (missing + type + nested + strict unknown)
+    let l2 = config.Loader.new()
+    l2.add_json("{
+        \"port\": \"not-a-number\",
+        \"db\": { \"port\": -5, \"prot\": 1 },
+        \"workers\": [{ \"name\": \"w1\", \"weight\": \"bad\" }]
+    }", "bad.json") ! { assert(false) return }
+
+    let errs = l2.validate[StrictAppConfig](true)
+    assert(errs.length >= 5) // unknown db.prot, missing name, bad port, bad db.port, bad workers[0].weight
+
+    // Valid config passes load_strict and validate
+    let l3 = config.Loader.new()
+    l3.add_json("{\"name\": \"ok\", \"db\": {\"host\": \"db1\", \"port\": 5432}, \"labels\": {\"env\": \"prod\"}}") ! { assert(false) return }
+    assert(l3.unknown_keys[StrictAppConfig]().length == 0)
+    assert(l3.validate[StrictAppConfig](true).length == 0)
+    let ok_cfg = l3.load_strict[StrictAppConfig]() ! { println(E.message) assert(false) return }
+    assert(ok_cfg.name == "ok")
+
+    // User validate() hook (!String on nested struct, !config.Error on root)
+    let l4 = config.Loader.new()
+    l4.add_json("{\"pool\": {\"min_conn\": 20, \"max_conn\": 5}}") ! { assert(false) return }
+    let nested_hook_err = false
+    l4.load[ValidatedRoot]() ! {
+        assert(E is .type)
+        assert(E.path == "pool")
+        assert(E.message.contains("min_conn cannot exceed max_conn"))
+        nested_hook_err = true
+    }
+    assert(nested_hook_err)
+    assert(l4.validate[ValidatedRoot]().length == 1)
+
+    let l5 = config.Loader.new()
+    l5.add_json("{\"name\": \"forbidden\", \"pool\": {\"min_conn\": 1, \"max_conn\": 5}}") ! { assert(false) return }
+    let root_hook_err = false
+    l5.load[ValidatedRoot]() ! {
+        assert(E is .type)
+        assert(E.path == "name")
+        assert(E.source == "validate")
+        root_hook_err = true
+    }
+    assert(root_hook_err)
+}
+
+test "typed: time.Duration, time.DateTime, url.Url, and custom from_config_string" {
+    // Public parse_duration helper
+    assert((config.parse_duration("30s") !!).seconds() == 30)
+    assert((config.parse_duration("1h30m15s") !!).seconds() == 5415)
+    assert((config.parse_duration("2d3h") !!).hours() == 51)
+    assert((config.parse_duration("1.5s") !!).ms() == 1500)
+    assert((config.parse_duration("250ms") !!).ms() == 250)
+    assert((config.parse_duration("100µs") !!).microseconds == 100)
+    assert((config.parse_duration("100μs") !!).microseconds == 100)
+    assert((config.parse_duration("-500ms") !!).ms() == -500)
+    assert((config.parse_duration("0") !!).microseconds == 0)
+
+    let bad_dur = false
+    config.parse_duration("10lightyears") ! { assert(E is .syntax) bad_dur = true }
+    assert(bad_dur)
+
+    let l1 = config.Loader.new()
+    l1.add_toml("
+        timeout = \"1m30s\"
+        idle = 2500
+        started_at = 2026-05-01T12:30:00Z
+        endpoint = \"https://api.example.com:8443/v1?x=1\"
+        secret_url = \"postgres://admin:topsecret@db.internal:5432/prod\"
+        ports = \"8000-8080\"
+    ") ! { println(E.message) assert(false) return }
+
+    let c1 = l1.load[StdlibTypesConfig]() ! { println(E.message) assert(false) return }
+    assert(c1.timeout.seconds() == 90)
+    assert(c1.idle.ms() == 2500)
+    let dt = c1.started_at
+    assert(isset(dt) && dt.year() == 2026 && dt.month() == 5 && dt.day() == 1 && dt.hour() == 12 && dt.minute() == 30)
+    let ep = c1.endpoint
+    assert(isset(ep) && ep.scheme == "https" && ep.host == "api.example.com" && (ep.port ?? 0) == 8443 && ep.path == "/v1")
+    let pr = c1.ports
+    assert(isset(pr) && pr.start == 8000 && pr.end == 8080)
+
+    // Redaction formats Duration/DateTime/Url cleanly and redacts secret_url
+    let dbg = config.redact_debug(c1)
+    assert(dbg.contains("\"timeout\":\"1m30s\""))
+    assert(dbg.contains("\"started_at\":\"2026-05-01T12:30:00Z\""))
+    assert(dbg.contains("\"endpoint\":\"https://api.example.com:8443/v1?x=1\""))
+    assert(dbg.contains("\"secret_url\":\"[REDACTED]\""))
+    assert(!dbg.contains("topsecret"))
+
+    // Custom from_config_string surfaces detailed error message, and redacts when $tag(secret)
+    let l2 = config.Loader.new()
+    l2.set("ports", "9000-8000")
+    let pr_err = false
+    l2.load[StdlibTypesConfig]() ! {
+        assert(E is .type)
+        assert(E.path == "ports")
+        assert(E.message.contains("start port must be <= end port"))
+        pr_err = true
+    }
+    assert(pr_err)
+
+    let l3 = config.Loader.new()
+    l3.set("secret_ports", "9000-8000")
+    let spr_err = false
+    l3.load[StdlibTypesConfig]() ! {
+        assert(E is .type)
+        assert(E.path == "secret_ports")
+        assert(E.message.contains("redacted"))
+        assert(!E.message.contains("9000"))
+        spr_err = true
+    }
+    assert(spr_err)
+
+    // Invalid URL rejected
+    let l4 = config.Loader.new()
+    l4.set("endpoint", "not a valid url")
+    let url_err = false
+    l4.load[StdlibTypesConfig]() ! { assert(E is .type) url_err = true }
+    assert(url_err)
+
+    // Env coercion for Duration as bare milliseconds
+    let l5 = config.Loader.new()
+    l5.set("timeout", "4500")
+    let c5 = l5.load[StdlibTypesConfig]() ! { println(E.message) assert(false) return }
+    assert(c5.timeout.ms() == 4500)
+}
+
+test "typed: int-keyed HashMap & FlatMap, omitempty, env provenance, and numeric boundaries" {
+    let l1 = config.Loader.new()
+    l1.add_json("{
+        \"by_code\": { \"200\": \"OK\", \"404\": \"Not Found\" },
+        \"flat_codes\": { \"1\": 100, \"2\": 200 },
+        \"omit_note\": null
+    }") ! { assert(false) return }
+
+    let c1 = l1.load[IntMapConfig]() ! { println(E.message) assert(false) return }
+    assert((c1.by_code.get(200) !!) == "OK")
+    assert((c1.by_code.get(404) !!) == "Not Found")
+    assert((c1.flat_codes.get(1) !!) == 100)
+    assert((c1.flat_codes.get(2) !!) == 200)
+    assert(c1.omit_note == "default-note")
+    assert(c1.omit_num == 42)
+
+    // Redaction of int-keyed maps (both redact_value and streaming redact_debug)
+    let rv = config.redact_value(c1)
+    assert(rv["by_code"]["200"].string == "OK")
+    assert(rv["flat_codes"]["1"].int == 100)
+    let rd = config.redact_debug(c1)
+    assert(rd.contains("\"200\":\"OK\""))
+    assert(rd.contains("\"1\":100"))
+
+    // Non-integer key in FlatMap[int, uint] throws .type and is caught by validate[IntMapConfig]
+    let l2 = config.Loader.new()
+    l2.add_json("{\"by_code\": {\"bad\": \"x\"}, \"flat_codes\": {\"abc\": 1}}") ! { assert(false) return }
+    let bad_key = false
+    l2.load[IntMapConfig]() ! { assert(E is .type) bad_key = true }
+    assert(bad_key)
+    let int_map_errs = l2.validate[IntMapConfig]()
+    assert(int_map_errs.length == 2)
+
+    // Numeric boundaries: i8 min/max, u64 max, i8 overflow, YAML NaN/Inf
+    let l3 = config.Loader.new()
+    l3.set("i8_val", "-128")
+    l3.set("u64_val", "18446744073709551615")
+    let c3 = l3.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+    assert(c3.i8_val == -128)
+    assert(c3.u64_val == 18446744073709551615)
+
+    let l3b = config.Loader.new()
+    l3b.set("i8_val", "127")
+    let c3b = l3b.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+    assert(c3b.i8_val == 127)
+
+    let l4 = config.Loader.new()
+    l4.set("i8_val", "128")
+    let i8_over = false
+    l4.load[CoerceConfig]() ! { assert(E is .type) i8_over = true }
+    assert(i8_over)
+
+    let l5 = config.Loader.new()
+    l5.add_yaml("f64_val: .inf\n") ! { assert(false) return }
+    let c5 = l5.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+    assert(c5.f64_val > 1e300)
+    // Streaming redaction writes Inf/NaN as null (valid JSON)
+    assert(config.redact_debug(c5).contains("\"f64_val\":null"))
+
+    let l5b = config.Loader.new()
+    l5b.add_yaml("f64_val: .nan\n") ! { assert(false) return }
+    let c5b = l5b.load[CoerceConfig]() ! { println(E.message) assert(false) return }
+    assert(c5b.f64_val != c5b.f64_val)
+    assert(config.redact_debug(c5b).contains("\"f64_val\":null"))
+
+    // $tag(env) provenance is recorded in loader.source_of after load[T]()
+    let l6 = config.Loader.new().use_process_env(false)
+    l6.add_dotenv("VCFG_DATABASE_URL=postgres://x\nVCFG_API_TOKEN=tok\n", "", "__", ".env") ! { assert(false) return }
+    l6.set("allowed_origins", "https://a")
+    let _ = l6.load[EnvTagApp]() ! { println(E.message) assert(false) return }
+    assert((l6.source_of("database_url") ?? "") == ".env:VCFG_DATABASE_URL")
+    assert((l6.source_of("auth.api_token") ?? "") == ".env:VCFG_API_TOKEN")
+}
+
+test "typed: cyclic pointer redaction and streaming redact_debug_into / redact_debug_in" {
+    let a = CycleNode { name: "node-a", token: "secret-a" }
+    let b = CycleNode { name: "node-b", token: "secret-b", next: a }
+    a.next = b
+
+    let rv = config.redact_value(a)
+    assert(rv["token"].string == "[REDACTED]")
+    assert(rv["next"]["token"].string == "[REDACTED]")
+    assert(rv["next"]["next"].string == "(recursion)")
+
+    let compact = config.redact_debug(a, false)
+    assert(compact.contains("\"(recursion)\""))
+    assert(!compact.contains("secret-a"))
+    assert(!compact.contains("secret-b"))
+
+    let pretty = config.redact_debug(a, true)
+    assert(pretty.contains("\n    \"name\": \"node-a\""))
+    assert(pretty.contains("\"(recursion)\""))
+
+    // redact_debug_into into ByteBuffer
+    let bb = ByteBuffer.new(64)
+    let n1 = config.redact_debug_into(a, bb, false) ! { assert(false) return }
+    assert(n1 == compact.bytes)
+    assert(bb.to_string() == compact)
+
+    // redact_debug_into into custom io.Writer (pretty)
+    let cw = TypedCountingWriter{}
+    let n2 = config.redact_debug_into(a, cw, true) ! { assert(false) return }
+    assert(n2 == pretty.bytes)
+    assert(cw.writes == 1)
+    assert(cw.buf.to_string() == pretty)
+
+    // redact_debug_in into fixed mutable slice
+    let slice = [u8]{ 0 x 512 }
+    let n3 = config.redact_debug_in(a, slice, false) ! { assert(false) return }
+    assert(n3 == compact.bytes)
+    assert(slice.view(0, n3).to_string() == compact)
+
+    // redact_debug_in throws .write when slice is too small
+    let tiny = [u8]{ 0 x 8 }
+    let too_small = false
+    config.redact_debug_in(a, tiny, false) ! {
+        assert(E == .write)
+        too_small = true
+    }
+    assert(too_small)
 }

@@ -64,11 +64,15 @@ fn format_path_source(path: String, source: String) String {
 }
 
 fn line_at_offset(text: String, offset: uint) uint {
-    let limit = offset < text.bytes ? offset : text.bytes
+    return line_at_offset_bytes(text, offset)
+}
+
+fn line_at_offset_bytes(data: local &[u8], offset: uint) uint {
+    let limit = offset < data.length ? offset : data.length
     let line: uint = 1
     let i: uint = 0
     while i < limit {
-        if text[i] == '\n' : line++
+        if data[i] == '\n' : line++
         i++
     }
     return line

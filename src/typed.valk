@@ -1,4 +1,6 @@
 use valk.json
+use valk.time
+use valk.url
 
 @ignore_access
 
@@ -10,13 +12,31 @@ fn meta_coerce(meta: ?EntryMeta) bool {
     return isset(meta) ? meta.coerce : false
 }
 
-fn throw_type_error(path: String, source: String, expected: String, actual: json.Value, secret: bool) !Error {
+fn map_hook_error(err: $ErrT, path: String, src: String, fallback: String) Error {
+    let where = format_path_source(path, src)
+    #if ErrT.$is_type_of(Error)
+    if err.path.is_empty() && err.source.is_empty() {
+        return .type(where + ": " + err.message, path, src)
+    }
+    return err
+    #elif ErrT.$has_method(to_string)
+    return .type(where + ": " + err.to_string(), path, src)
+    #else
+    return .type(where + " " + fallback, path, src)
+    #end
+}
+
+fn make_type_error(path: String, source: String, expected: String, actual: json.Value, secret: bool) Error {
     let where = format_path_source(path, source)
     if secret {
-        throw .type(where + " should be " + expected + " (value redacted)", path, source)
+        return .type(where + " should be " + expected + " (value redacted)", path, source)
     }
     let got = actual.is_string ? "\"" + actual.string + "\"" : actual.string
-    throw .type(where + " should be " + expected + ", got " + got, path, source)
+    return .type(where + " should be " + expected + ", got " + got, path, source)
+}
+
+fn throw_type_error(path: String, source: String, expected: String, actual: json.Value, secret: bool) !Error {
+    throw make_type_error(path, source, expected, actual, secret)
 }
 
 fn parse_bool_string(text: String) ?bool {
@@ -26,25 +46,277 @@ fn parse_bool_string(text: String) ?bool {
     return null
 }
 
+/// Parses a human-readable duration string into a `time.Duration`.
+///
+/// Supports signed and compound durations with units `ns`, `us`, `µs`, `ms`, `s`, `m`, `h`,
+/// and `d` (such as `"30s"`, `"5m"`, `"500ms"`, `"1h30m"`, `"2d3h"`, `"1.5s"`, `"-250ms"`,
+/// or `"0"`). Throws `.syntax` on invalid syntax or overflow.
++ fn parse_duration(text: String) time.Duration !Error {
+    let dur = parse_duration_str(text) ?! {
+        throw .syntax("Invalid duration '" + text + "'", "", 0)
+    }
+    return dur
+}
+
+fn parse_duration_str(text: String) ?time.Duration {
+    let s = text.trim()
+    if s.is_empty() : return null
+
+    let pos: uint = 0
+    let neg = false
+    if s[pos] == '-' {
+        neg = true
+        pos++
+    } else if s[pos] == '+' {
+        pos++
+    }
+    if pos >= s.bytes : return null
+
+    if pos + 1 == s.bytes && s[pos] == '0' {
+        return time.Duration.of_us(0)
+    }
+
+    let max_pos: u64 = 9_223_372_036_854_775_807
+    let max_limit: u64 = neg ? 9_223_372_036_854_775_808 : max_pos
+    let total_us: u64 = 0
+    let parts: uint = 0
+
+    while pos < s.bytes {
+        let had_int = false
+        let int_part: u64 = 0
+        while pos < s.bytes && s[pos] >= '0' && s[pos] <= '9' {
+            had_int = true
+            let d = (s[pos] - '0').to(u64)
+            if int_part > (max_limit - d) / 10 : return null
+            int_part = int_part * 10 + d
+            pos++
+        }
+
+        let had_frac = false
+        let frac9: u64 = 0
+        let frac_digits: uint = 0
+        if pos < s.bytes && s[pos] == '.' {
+            pos++
+            while pos < s.bytes && s[pos] >= '0' && s[pos] <= '9' {
+                had_frac = true
+                if frac_digits < 9 {
+                    frac9 = frac9 * 10 + (s[pos] - '0').to(u64)
+                    frac_digits++
+                }
+                pos++
+            }
+            while frac_digits < 9 {
+                frac9 *= 10
+                frac_digits++
+            }
+        }
+
+        if !had_int && !had_frac : return null
+
+        let unit_start = pos
+        while pos < s.bytes {
+            let ch = s[pos]
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == 0xc2 || ch == 0xb5 || ch == 0xce || ch == 0xbc {
+                pos++
+                continue
+            }
+            break
+        }
+        if pos == unit_start : return null
+        let unit = s.range(unit_start, pos - unit_start)
+
+        let term_us: u64 = 0
+        if unit == "ns" {
+            term_us = int_part / 1000
+        } else if unit == "us" || unit == "µs" || unit == "μs" {
+            if int_part > max_limit : return null
+            term_us = int_part
+        } else if unit == "ms" {
+            let unit_us: u64 = 1_000
+            if int_part > max_limit / unit_us : return null
+            let whole_us = int_part * unit_us
+            let frac_us = frac9 / 1_000_000
+            if frac_us > max_limit - whole_us : return null
+            term_us = whole_us + frac_us
+        } else if unit == "s" || unit == "m" || unit == "h" || unit == "d" {
+            let unit_s: u64 = 1
+            if unit == "m" : unit_s = 60
+            else if unit == "h" : unit_s = 3_600
+            else if unit == "d" : unit_s = 86_400
+            let unit_us: u64 = unit_s * 1_000_000
+            if int_part > max_limit / unit_us : return null
+            let whole_us = int_part * unit_us
+            // frac9 <= 999_999_999 and unit_s <= 86_400, so product fits comfortably in u64
+            let frac_us = (frac9 * unit_s) / 1_000
+            if frac_us > max_limit - whole_us : return null
+            term_us = whole_us + frac_us
+        } else {
+            return null
+        }
+
+        if term_us > max_limit - total_us : return null
+        total_us += term_us
+        parts++
+    }
+
+    if parts == 0 : return null
+    if neg {
+        if total_us == 9_223_372_036_854_775_808 {
+            return time.Duration.of_us(int.$min)
+        }
+        return time.Duration.of_us(-total_us.to(int))
+    }
+    return time.Duration.of_us(total_us.to(int))
+}
+
+fn parse_url_config(text: String) ?url.Url {
+    let s = text.trim()
+    if s.is_empty() : return null
+    let i: uint = 0
+    while i < s.bytes {
+        let ch = s[i]
+        if ch <= 0x20 || ch == 0x7f : return null
+        i++
+    }
+    let parsed = url.parse(s)
+    if parsed.scheme.is_empty() && parsed.host.is_empty() && !s.starts_with("/") : return null
+    return parsed
+}
+
 fn is_empty_collection(data: $T) bool {
     #if T.$is_nullable
     if !isset(data) : return true
     return is_empty_collection(data)
     #elif T.$has_method(is_config_empty)
     return data.is_config_empty()
-    #elif T.$is_type_of(String)
+    #elif T.$is_type_of(String) && !T.$is_enum
     return data.is_empty()
     #else
     return false
     #end
 }
 
-fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) T !Error {
+fn value_to[T](
+    loader: Loader,
+    value: json.Value,
+    path: String,
+    meta_path: String,
+    meta: ?EntryMeta,
+    secret: bool,
+    depth: uint,
+    max_depth: uint
+) T !Error {
+    if depth > max_depth {
+        throw .syntax("Configuration nesting exceeds maximum depth of " + max_depth, meta_source(meta), 0)
+    }
+
     #if T.$is_nullable
     if value.is_null : return null
-    return value_to[T.$nonnull](loader, value, path, meta_path, meta, secret) !>
+    return value_to[T.$nonnull](loader, value, path, meta_path, meta, secret, depth, max_depth) !>
     #elif T.$is_type_of(json.Value)
     return value
+    #elif T.$is_type_of(time.Duration)
+    if value.is_string {
+        let parsed = parse_duration_str(value.string)
+        if isset(parsed) : return parsed
+        if meta_coerce(meta) {
+            let ms = value.string.trim().to_int() ! {
+                throw_type_error(path, meta_source(meta), "a duration (e.g. \"30s\", \"500ms\", \"1h30m\")", value, secret) !>
+                return time.Duration.of_us(0)
+            }
+            if ms > int.$max / 1000 || ms < int.$min / 1000 {
+                throw_type_error(path, meta_source(meta), "a duration that fits in microseconds", value, secret) !>
+            }
+            return time.Duration.of_ms(ms)
+        }
+        throw_type_error(path, meta_source(meta), "a duration (e.g. \"30s\", \"500ms\", \"1h30m\")", value, secret) !>
+    }
+    if value.is_number {
+        let ms = value.int_value() ! {
+            let f = value.float
+            if f != f || (f - f) != (f - f) {
+                throw_type_error(path, meta_source(meta), "a finite duration in milliseconds", value, secret) !>
+            }
+            let us_f = f * 1000.0
+            if us_f > 9223372036854774784.0 || us_f < -9223372036854775808.0 {
+                throw_type_error(path, meta_source(meta), "a duration that fits in microseconds", value, secret) !>
+            }
+            return time.Duration.of_us(us_f.to(int))
+        }
+        if ms > int.$max / 1000 || ms < int.$min / 1000 {
+            throw_type_error(path, meta_source(meta), "a duration that fits in microseconds", value, secret) !>
+        }
+        return time.Duration.of_ms(ms)
+    }
+    throw_type_error(path, meta_source(meta), "a duration (e.g. \"30s\", \"500ms\") or milliseconds number", value, secret) !>
+    return time.Duration.of_us(0)
+    #elif T.$is_type_of(time.DateTime)
+    if !value.is_string : throw_type_error(path, meta_source(meta), "an ISO 8601 date/time string", value, secret) !>
+    return time.DateTime.from_iso8601(value.string.trim()) ! {
+        throw_type_error(path, meta_source(meta), "an ISO 8601 date/time", value, secret) !>
+        return time.DateTime.now()
+    }
+    #elif T.$is_type_of(url.Url)
+    if !value.is_string : throw_type_error(path, meta_source(meta), "a URL string", value, secret) !>
+    let parsed = parse_url_config(value.string) ?! {
+        throw_type_error(path, meta_source(meta), "a valid URL", value, secret) !>
+        return url.parse("http://localhost")
+    }
+    return parsed
+    #elif T.$is_enum && T.$is_integer
+    if value.is_number {
+        let num = value.int_value() ! {
+            throw_type_error(path, meta_source(meta), "an integer enum value", value, secret) !>
+            return T.items().get(0) !!
+        }
+        each T.items() as item {
+            if item.to(int) == num : return item
+        }
+        throw_type_error(path, meta_source(meta), "a valid enum value", value, secret) !>
+        return T.items().get(0) !!
+    }
+    if value.is_string {
+        let raw = value.string.trim()
+        // 1. Exact variant name
+        each T.items() as item {
+            if item.name() == raw : return item
+        }
+        // 2. Normalized variant name (case-insensitive, '-' == '_')
+        each T.items() as item {
+            if keys_equal_normalized(item.name(), raw) : return item
+        }
+        // 3. Coerced numeric string from env/dotenv/override layers
+        if meta_coerce(meta) {
+            let num = raw.to_int() ! {
+                throw_type_error(path, meta_source(meta), "a valid enum name or integer value", value, secret) !>
+                return T.items().get(0) !!
+            }
+            each T.items() as item {
+                if item.to(int) == num : return item
+            }
+        }
+        throw_type_error(path, meta_source(meta), "a valid enum name or integer value", value, secret) !>
+        return T.items().get(0) !!
+    }
+    throw_type_error(path, meta_source(meta), "an enum name or integer value", value, secret) !>
+    return T.items().get(0) !!
+    #elif T.$is_enum
+    if !value.is_string : throw_type_error(path, meta_source(meta), "a string enum value", value, secret) !>
+    let raw = meta_coerce(meta) ? value.string.trim() : value.string
+    // 1. Exact underlying string value
+    each T.items() as item {
+        if item.to(String) == raw : return item
+    }
+    // 2. Exact variant name
+    each T.items() as item {
+        if item.name() == raw : return item
+    }
+    // 3. Case-insensitive / '-' == '_' match against value or variant name
+    each T.items() as item {
+        if keys_equal_normalized(item.to(String), raw) || keys_equal_normalized(item.name(), raw) : return item
+    }
+    throw_type_error(path, meta_source(meta), "a valid enum value", value, secret) !>
+    return T.items().get(0) !!
     #elif T.$is_type_of(String)
     if !value.is_string : throw_type_error(path, meta_source(meta), "a string", value, secret) !>
     return value.string
@@ -59,29 +331,20 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
     }
     throw_type_error(path, meta_source(meta), "a boolean", value, secret) !>
     return false
-    #elif T.$is_enum && T.$is_integer
-    let num: int = 0
-    if value.is_number {
-        num = value.int_value() ! {
-            throw_type_error(path, meta_source(meta), "an integer enum value", value, secret) !>
-            return T.items().get(0) !!
-        }
-    } else if meta_coerce(meta) && value.is_string {
-        num = value.string.trim().to_int() ! {
-            throw_type_error(path, meta_source(meta), "an integer enum value", value, secret) !>
-            return T.items().get(0) !!
-        }
-    } else {
-        throw_type_error(path, meta_source(meta), "an integer enum value", value, secret) !>
-    }
-    each T.items() as item {
-        if item.to(int) == num : return item
-    }
-    throw_type_error(path, meta_source(meta), "a valid enum value", value, secret) !>
-    return T.items().get(0) !!
     #elif T.$is_integer
     if value.is_number {
         let number = value.int_value() ! {
+            #if !T.$is_signed && size_of(T) == 8
+            // Allow unsigned 64-bit integers above int.$max via string representation if whole
+            if value.is_float {
+                let raw_str = value.string
+                let u = raw_str.to_number[T]() ! {
+                    throw_type_error(path, meta_source(meta), "an integer that fits the field", value, secret) !>
+                    return 0.to(T)
+                }
+                return u
+            }
+            #end
             throw_type_error(path, meta_source(meta), "an integer that fits the field", value, secret) !>
             return 0.to(T)
         }
@@ -127,7 +390,17 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
     }
     return converted
     #elif T.$has_method(from_config_value)
-    return T.from_config_value(loader, value, path, meta_path, meta, secret) !>
+    return T.from_config_value(loader, value, path, meta_path, meta, secret, depth, max_depth) !>
+    #elif T.$has_method(from_config_string)
+    if !value.is_string : throw_type_error(path, meta_source(meta), "a string", value, secret) !>
+    return T.from_config_string(value.string) ! {
+        let src = meta_source(meta)
+        if secret {
+            let where = format_path_source(path, src)
+            throw .type(where + " is invalid (value redacted)", path, src)
+        }
+        throw map_hook_error(E, path, src, "is invalid")
+    }
     #elif T.$has_method(from_json_value)
     return T.from_json_value(value) ! {
         throw_type_error(path, meta_source(meta), "a value of the field's type", value, secret) !>
@@ -188,6 +461,7 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
                 has_val = true
                 field_val = json.new_string(env_hit.value)
                 field_meta = env_hit.meta
+                loader.set_meta_entry(field_meta_path, env_hit.meta)
             }
             #end
 
@@ -196,8 +470,8 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
                 throw .missing(format_path_source(field_path, "") + " is required", field_path, "")
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
                 return prop.$default_value
-                #elif prop.$type.$is_structural && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
-                return value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret) !>
+                #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
+                return value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth) !>
                 #else
                 throw .missing(format_path_source(field_path, "") + " is missing", field_path, "")
                 #end
@@ -212,7 +486,7 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
                 let src = meta_source(field_meta)
                 throw .missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src)
             }
-            let decoded = value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret) !>
+            let decoded = value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth) !>
             if is_empty_collection(decoded) {
                 let src = meta_source(field_meta)
                 throw .missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src)
@@ -227,36 +501,224 @@ fn value_to[T](loader: Loader, value: json.Value, path: String, meta_path: Strin
                 throw .missing(format_path_source(field_path, src) + " is missing", field_path, src)
                 #end
             }
-            return value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret) !>
+            return value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth) !>
             #end
             #end
         }
         #end
     }
+    #if T.$has_method(validate)
+    result.validate() ! {
+        throw map_hook_error(E, path, meta_source(meta), "failed validation")
+    }
+    #end
     return result
     #end
 }
 
-/// Formats `data` as JSON with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
-///
-/// Safe to log or print when inspecting loaded configuration.
-+ fn redact_debug(data: $T, pretty: bool (false)) String {
-    let stack = Array[uint]{}
-    return json.encode(redact_value_inner(data, stack), pretty)
+fn collect_unknown_keys[T](value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+    if depth > max_depth : return
+    #if T.$is_nullable
+    if value.is_null : return
+    collect_unknown_keys[T.$nonnull](value, path, out, depth, max_depth)
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float
+    return
+    #elif T.$has_method(collect_unknown_config_keys)
+    T.collect_unknown_config_keys(value, path, out, depth, max_depth)
+    #elif T.$has_method(from_config_string) || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    return
+    #else
+    if !value.is_object : return
+    each value.object as child, key {
+        let child_path = path.is_empty() ? key : path + "." + key
+        let known = false
+        #loop properties T as prop
+        #if prop.$tag("config") != "-"
+        #if prop.$has_tag("config")
+        let name = prop.$tag("config")
+        #elif prop.$has_tag("json") && prop.$tag("json") != "-"
+        let name = prop.$tag("json")
+        #elif prop.$has_tag("toml") && prop.$tag("toml") != "-"
+        let name = prop.$tag("toml")
+        #elif prop.$has_tag("yaml") && prop.$tag("yaml") != "-"
+        let name = prop.$tag("yaml")
+        #else
+        let name = prop.name
+        #end
+        if !known && keys_equal_normalized(key, name) {
+            known = true
+            collect_unknown_keys[prop](child, child_path, out, depth + 1, max_depth)
+        }
+        #end
+        #end
+        if !known {
+            out.append(child_path)
+        }
+    }
+    #end
 }
 
-/// Converts `data` into a `json.Value` with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
-+ fn redact_value(data: $T) json.Value {
-    let stack = Array[uint]{}
-    return redact_value_inner(data, stack)
+fn check_required_non_empty[P](
+    loader: Loader,
+    field_val: json.Value,
+    field_path: String,
+    field_meta_path: String,
+    field_meta: ?EntryMeta,
+    field_secret: bool,
+    depth: uint,
+    max_depth: uint,
+    errs: Array[Error]
+) {
+    let decoded = value_to[P](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth, max_depth) ! {
+        errs.append(E)
+        return
+    }
+    if is_empty_collection(decoded) {
+        let src = meta_source(field_meta)
+        errs.append(.missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src))
+    }
 }
 
-fn redact_value_inner(data: $T, stack: Array[uint]) json.Value {
+fn validate_value_to[T](
+    loader: Loader,
+    value: json.Value,
+    path: String,
+    meta_path: String,
+    meta: ?EntryMeta,
+    secret: bool,
+    depth: uint,
+    max_depth: uint,
+    errs: Array[Error]
+) {
+    if depth > max_depth {
+        errs.append(.syntax("Configuration nesting exceeds maximum depth of " + max_depth, meta_source(meta), 0))
+        return
+    }
+    #if T.$is_nullable
+    if value.is_null : return
+    validate_value_to[T.$nonnull](loader, value, path, meta_path, meta, secret, depth, max_depth, errs)
+    #elif T.$has_method(validate_config_value)
+    T.validate_config_value(loader, value, path, meta_path, meta, secret, depth, max_depth, errs)
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float || T.$has_method(from_config_string) || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    let _ = value_to[T](loader, value, path, meta_path, meta, secret, depth, max_depth) ! {
+        errs.append(E)
+        return
+    }
+    #else
+    if !value.is_object {
+        errs.append(make_type_error(path, meta_source(meta), "an object", value, secret))
+        return
+    }
+    let errs_before = errs.length
+    let source_obj = value.object
+    #loop properties T as prop
+    #if prop.$tag("config") != "-"
+    {
+        #if prop.$has_tag("config")
+        let name = prop.$tag("config")
+        #elif prop.$has_tag("json") && prop.$tag("json") != "-"
+        let name = prop.$tag("json")
+        #elif prop.$has_tag("toml") && prop.$tag("toml") != "-"
+        let name = prop.$tag("toml")
+        #elif prop.$has_tag("yaml") && prop.$tag("yaml") != "-"
+        let name = prop.$tag("yaml")
+        #else
+        let name = prop.name
+        #end
+
+        let field_path = path.is_empty() ? name : path + "." + name
+        let field_secret = secret || prop.$has_tag("secret")
+
+        let matched = find_matching_key(source_obj, name)
+        let has_val = isset(matched)
+        let field_val: json.Value = null
+        let field_meta_path = meta_path.is_empty() ? name : meta_path + "." + name
+        let field_meta: ?EntryMeta = meta
+        if isset(matched) {
+            field_val = source_obj.get(matched) !? null
+            field_meta_path = meta_path.is_empty() ? matched : meta_path + "." + matched
+            field_meta = loader.meta.get(field_meta_path) !? meta
+        }
+
+        #if prop.$has_tag("env")
+        let env_hit = loader.resolve_env_tag(prop.$tag("env"), has_val, field_meta)
+        if env_hit.found {
+            has_val = true
+            field_val = json.new_string(env_hit.value)
+            field_meta = env_hit.meta
+        }
+        #end
+
+        if !has_val {
+            #if prop.$has_tag("required")
+            errs.append(.missing(format_path_source(field_path, "") + " is required", field_path, ""))
+            #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            // Uses default
+            #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
+            validate_value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth, errs)
+            #else
+            errs.append(.missing(format_path_source(field_path, "") + " is missing", field_path, ""))
+            #end
+        } else {
+            #if prop.$has_tag("required")
+            if field_val.is_null {
+                let src = meta_source(field_meta)
+                errs.append(.missing(format_path_source(field_path, src) + " is required", field_path, src))
+            } else if field_val.is_string && field_val.string.is_empty() {
+                let src = meta_source(field_meta)
+                errs.append(.missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src))
+            } else {
+                let before_prop = errs.length
+                validate_value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth, errs)
+                if errs.length == before_prop {
+                    check_required_non_empty[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth, errs)
+                }
+            }
+            #else
+            if field_val.is_null {
+                #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+                // Uses default
+                #else
+                let src = meta_source(field_meta)
+                errs.append(.missing(format_path_source(field_path, src) + " is missing", field_path, src))
+                #end
+            } else {
+                validate_value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth, errs)
+            }
+            #end
+        }
+    }
+    #end
+    #end
+
+    #if T.$has_method(validate)
+    if errs.length == errs_before {
+        let _ = value_to[T](loader, value, path, meta_path, meta, secret, depth, max_depth) ! {
+            errs.append(E)
+            return
+        }
+    }
+    #end
+    #end
+}
+
+fn config_to_json_value(data: $T, stack: Array[uint], depth: uint, max_depth: uint) json.Value {
+    if depth >= max_depth : return null
     #if T.$is_nullable
     if !isset(data) : return null
-    return redact_value_inner(data, stack)
-    #elif T.$has_method(to_config_redacted)
-    return data.to_config_redacted(stack)
+    return config_to_json_value(data, stack, depth, max_depth)
+    #elif T.$is_type_of(time.Duration)
+    return json.new_string(data.to_string())
+    #elif T.$is_type_of(time.DateTime)
+    return json.new_string(data.to_iso8601())
+    #elif T.$is_type_of(url.Url)
+    return json.new_string(data.to_string())
+    #elif T.$is_enum && T.$is_integer
+    return json.from(data.to(int))
+    #elif T.$is_enum
+    return json.new_string(data.to(String))
+    #elif T.$has_method(to_config_json)
+    return data.to_config_json(stack, depth, max_depth)
     #elif T.$has_method(to_json_string)
     return json.new_string(data.to_json_string())
     #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
@@ -265,7 +727,7 @@ fn redact_value_inner(data: $T, stack: Array[uint]) json.Value {
     #if T.$is_pointer
     @unsafe
     let node = data.@cast(ptr).@cast(uint)
-    if stack.contains(node) : return json.new_string("(recursion)")
+    if stack.contains(node) : return null
     stack.append(node)
     #end
     let out = Map[json.Value]{}
@@ -282,16 +744,7 @@ fn redact_value_inner(data: $T, stack: Array[uint]) json.Value {
     #else
     let name = prop.name
     #end
-    #if prop.$has_tag("secret")
-    #if prop.$type.$is_nullable
-    if !isset(prop) : out.set(name, null)
-    else : out.set(name, json.new_string("[REDACTED]"))
-    #else
-    out.set(name, json.new_string("[REDACTED]"))
-    #end
-    #else
-    out.set(name, redact_value_inner(prop, stack))
-    #end
+    out.set(name, config_to_json_value(prop, stack, depth + 1, max_depth))
     #end
     #end
     #if T.$is_pointer
@@ -306,24 +759,50 @@ extend Array[CONFIG_ITEM] {
         return this.length == 0
     }
 
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         #if CONFIG_ITEM.$is_raw_pointer
         @unsafe
         #end
         let result = Array[json.Value]{}
         each this as item {
-            result.append(redact_value_inner(item, stack))
+            result.append(config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_array(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_array : return
+        each value.array as item, index {
+            collect_unknown_keys[CONFIG_ITEM](item, path + "[" + index + "]", out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if value.is_array {
+            each value.array as item, index {
+                validate_value_to[CONFIG_ITEM](loader, item, path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        if meta_coerce(meta) && value.is_string {
+            let trimmed = value.string.trim()
+            if trimmed.is_empty() : return
+            let parts = trimmed.split(",")
+            each parts as part, index {
+                validate_value_to[CONFIG_ITEM](loader, json.new_string(part.trim()), path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        errs.append(make_type_error(path, meta_source(meta), "an array", value, secret))
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         let result = SELF.new()
         if value.is_array {
             each value.array as item, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.append(value_to[CONFIG_ITEM](loader, item, item_path, item_meta_path, meta, secret) !>)
+                result.append(value_to[CONFIG_ITEM](loader, item, item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }
@@ -334,7 +813,7 @@ extend Array[CONFIG_ITEM] {
             each parts as part, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.append(value_to[CONFIG_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret) !>)
+                result.append(value_to[CONFIG_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }
@@ -349,35 +828,82 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
     }
 
     #if CONFIG_KEY.$is_type_of(String)
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key, redact_value_inner(item, stack))
+            result.set(key, config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_object(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_object : return
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            collect_unknown_keys[CONFIG_VALUE](item, item_path, out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if !value.is_object {
+            errs.append(make_type_error(path, meta_source(meta), "an object", value, secret))
+            return
+        }
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
+            let item_meta = loader.meta.get(item_meta_path) !? meta
+            validate_value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
+        }
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         if !value.is_object : throw_type_error(path, meta_source(meta), "an object", value, secret) !>
         let result = SELF.new()
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
             let item_meta = loader.meta.get(item_meta_path) !? meta
-            result.set(key, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret) !>)
+            result.set(key, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
         }
         return result
     }
     #elif CONFIG_KEY.$is_integer && !CONFIG_KEY.$is_enum
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key.to_string(), redact_value_inner(item, stack))
+            result.set(key.to_string(), config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_object(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_object : return
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            collect_unknown_keys[CONFIG_VALUE](item, item_path, out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if !value.is_object {
+            errs.append(make_type_error(path, meta_source(meta), "an object", value, secret))
+            return
+        }
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
+            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let _ = key.to_number[CONFIG_KEY]() ! {
+                let src = meta_source(item_meta)
+                errs.append(.type(format_path_source(item_path, src) + " should have an integer key", item_path, src))
+                continue
+            }
+            validate_value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
+        }
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         if !value.is_object : throw_type_error(path, meta_source(meta), "an object", value, secret) !>
         let result = SELF.new()
         each value.object as item, key {
@@ -388,7 +914,7 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
                 let src = meta_source(item_meta)
                 throw .type(format_path_source(item_path, src) + " should have an integer key", item_path, src)
             }
-            result.set(number, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret) !>)
+            result.set(number, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
         }
         return result
     }
@@ -401,22 +927,93 @@ extend FlatMap[CONFIG_FLAT_KEY, CONFIG_FLAT_VALUE] {
     }
 
     #if CONFIG_FLAT_KEY.$is_type_of(String)
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key, redact_value_inner(item, stack))
+            result.set(key, config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_object(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_object : return
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            collect_unknown_keys[CONFIG_FLAT_VALUE](item, item_path, out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if !value.is_object {
+            errs.append(make_type_error(path, meta_source(meta), "an object", value, secret))
+            return
+        }
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
+            let item_meta = loader.meta.get(item_meta_path) !? meta
+            validate_value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
+        }
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         if !value.is_object : throw_type_error(path, meta_source(meta), "an object", value, secret) !>
         let result = SELF.new()
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
             let item_meta = loader.meta.get(item_meta_path) !? meta
-            result.set(key, value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret) !>)
+            result.set(key, value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
+        }
+        return result
+    }
+    #elif CONFIG_FLAT_KEY.$is_integer && !CONFIG_FLAT_KEY.$is_enum
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key.to_string(), config_to_json_value(item, stack, depth + 1, max_depth))
+        }
+        return json.new_object(result)
+    }
+
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_object : return
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            collect_unknown_keys[CONFIG_FLAT_VALUE](item, item_path, out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if !value.is_object {
+            errs.append(make_type_error(path, meta_source(meta), "an object", value, secret))
+            return
+        }
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
+            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let _ = key.to_number[CONFIG_FLAT_KEY]() ! {
+                let src = meta_source(item_meta)
+                errs.append(.type(format_path_source(item_path, src) + " should have an integer key", item_path, src))
+                continue
+            }
+            validate_value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
+        }
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
+        if !value.is_object : throw_type_error(path, meta_source(meta), "an object", value, secret) !>
+        let result = SELF.new()
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
+            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let number = key.to_number[CONFIG_FLAT_KEY]() ! {
+                let src = meta_source(item_meta)
+                throw .type(format_path_source(item_path, src) + " should have an integer key", item_path, src)
+            }
+            result.set(number, value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
         }
         return result
     }
@@ -428,21 +1025,47 @@ extend HashSet[CONFIG_SET_ITEM] {
         return this.length == 0
     }
 
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         let result = Array[json.Value]{}
         each this as item {
-            result.append(redact_value_inner(item, stack))
+            result.append(config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_array(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_array : return
+        each value.array as item, index {
+            collect_unknown_keys[CONFIG_SET_ITEM](item, path + "[" + index + "]", out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if value.is_array {
+            each value.array as item, index {
+                validate_value_to[CONFIG_SET_ITEM](loader, item, path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        if meta_coerce(meta) && value.is_string {
+            let trimmed = value.string.trim()
+            if trimmed.is_empty() : return
+            let parts = trimmed.split(",")
+            each parts as part, index {
+                validate_value_to[CONFIG_SET_ITEM](loader, json.new_string(part.trim()), path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        errs.append(make_type_error(path, meta_source(meta), "an array", value, secret))
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         let result = SELF.new()
         if value.is_array {
             each value.array as item, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.add(value_to[CONFIG_SET_ITEM](loader, item, item_path, item_meta_path, meta, secret) !>)
+                result.add(value_to[CONFIG_SET_ITEM](loader, item, item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }
@@ -453,7 +1076,7 @@ extend HashSet[CONFIG_SET_ITEM] {
             each parts as part, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.add(value_to[CONFIG_SET_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret) !>)
+                result.add(value_to[CONFIG_SET_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }
@@ -467,21 +1090,47 @@ extend Deque[CONFIG_DEQUE_ITEM] {
         return this.length == 0
     }
 
-    - fn to_config_redacted(stack: Array[uint]) json.Value {
+    - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
         let result = Array[json.Value]{}
         each this as item {
-            result.append(redact_value_inner(item, stack))
+            result.append(config_to_json_value(item, stack, depth + 1, max_depth))
         }
         return json.new_array(result)
     }
 
-    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool) SELF !Error {
+    - static fn collect_unknown_config_keys(value: json.Value, path: String, out: Array[String], depth: uint, max_depth: uint) {
+        if !value.is_array : return
+        each value.array as item, index {
+            collect_unknown_keys[CONFIG_DEQUE_ITEM](item, path + "[" + index + "]", out, depth + 1, max_depth)
+        }
+    }
+
+    - static fn validate_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint, errs: Array[Error]) {
+        if value.is_array {
+            each value.array as item, index {
+                validate_value_to[CONFIG_DEQUE_ITEM](loader, item, path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        if meta_coerce(meta) && value.is_string {
+            let trimmed = value.string.trim()
+            if trimmed.is_empty() : return
+            let parts = trimmed.split(",")
+            each parts as part, index {
+                validate_value_to[CONFIG_DEQUE_ITEM](loader, json.new_string(part.trim()), path + "[" + index + "]", meta_path + "[" + index + "]", meta, secret, depth + 1, max_depth, errs)
+            }
+            return
+        }
+        errs.append(make_type_error(path, meta_source(meta), "an array", value, secret))
+    }
+
+    - static fn from_config_value(loader: Loader, value: json.Value, path: String, meta_path: String, meta: ?EntryMeta, secret: bool, depth: uint, max_depth: uint) SELF !Error {
         let result = SELF.new()
         if value.is_array {
             each value.array as item, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.push_back(value_to[CONFIG_DEQUE_ITEM](loader, item, item_path, item_meta_path, meta, secret) !>)
+                result.push_back(value_to[CONFIG_DEQUE_ITEM](loader, item, item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }
@@ -492,7 +1141,7 @@ extend Deque[CONFIG_DEQUE_ITEM] {
             each parts as part, index {
                 let item_path = path + "[" + index + "]"
                 let item_meta_path = meta_path + "[" + index + "]"
-                result.push_back(value_to[CONFIG_DEQUE_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret) !>)
+                result.push_back(value_to[CONFIG_DEQUE_ITEM](loader, json.new_string(part.trim()), item_path, item_meta_path, meta, secret, depth + 1, max_depth) !>)
             }
             return result
         }

@@ -1,0 +1,560 @@
+use valk.io
+use valk.json
+use valk.time
+use valk.url
+
+@ignore_access
+
+global redact_scratch: ByteBuffer (.new(2048))
+global redact_scratch_busy: bool (false)
+
+/// Formats `data` as JSON with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
+///
+/// Streams JSON directly into a single `ByteBuffer` without building an intermediate
+/// `json.Value` DOM tree. Safe to log or print when inspecting loaded configuration.
++ fn redact_debug(data: $T, pretty: bool (false)) String {
+    let out = ByteBuffer.new(256)
+    let stack = Array[uint]{}
+    if pretty : write_redacted[true](data, out, 0, stack)
+    else : write_redacted[false](data, out, 0, stack)
+    return out.into_string()
+}
+
+/// Streams `data` encoded as redacted JSON directly to an `io.Writer` and returns the bytes
+/// written, without building an intermediate `json.Value` DOM tree.
+///
+/// A `ByteBuffer` is written directly with zero extra copies; any other `io.Writer` receives
+/// the encoded bytes via `io.write_all`.
++ fn redact_debug_into(data: $T, out: io.Writer, pretty: bool (false)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            let stack = Array[uint]{}
+            if pretty : write_redacted[true](data, buf, 0, stack)
+            else : write_redacted[false](data, buf, 0, stack)
+            return buf.length - before
+        }
+        default => {
+            let buf = ByteBuffer.new(256)
+            let stack = Array[uint]{}
+            if pretty : write_redacted[true](data, buf, 0, stack)
+            else : write_redacted[false](data, buf, 0, stack)
+            io.write_all(out, buf.view(0, buf.length)) !>
+            return buf.length
+        }
+    }
+}
+
+/// Streams `data` encoded as redacted JSON into a caller-provided mutable byte slice `out` and
+/// returns the number of bytes written.
+///
+/// Throws `.write` if `out` is too small to hold the encoded output.
++ fn redact_debug_in(data: $T, out: local mut &[u8], pretty: bool (false)) uint !io.IoError {
+    let buf = redact_scratch_busy ? ByteBuffer.new(256) : redact_scratch
+    let reused = !redact_scratch_busy
+    if reused {
+        redact_scratch_busy = true
+        buf.clear()
+    }
+    defer {
+        if reused {
+            if buf.size > 262_144 : buf.shrink_capacity(2048)
+            redact_scratch_busy = false
+        }
+    }
+    let stack = Array[uint]{}
+    if pretty : write_redacted[true](data, buf, 0, stack)
+    else : write_redacted[false](data, buf, 0, stack)
+    return copy_buf_into_slice(buf, out) !>
+}
+
+/// Converts `data` into a `json.Value` with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
++ fn redact_value(data: $T) json.Value {
+    let stack = Array[uint]{}
+    return redact_value_inner(data, stack, 0)
+}
+
+fn write_json_indent(out: ByteBuffer, depth: uint) {
+    out.write_byte('\n')
+    let i: uint = 0
+    while i < depth {
+        out.write("    ")
+        i++
+    }
+}
+
+fn write_json_str(out: ByteBuffer, s: String) {
+    out.write_byte('"')
+    let i: uint = 0
+    let start: uint = 0
+    while i < s.bytes {
+        let ch = s[i]
+        if ch == '"' || ch == '\\' || ch < 0x20 {
+            if i > start : out.write(s.view(start, i - start))
+            if ch == '"' : out.write("\\\"")
+            else if ch == '\\' : out.write("\\\\")
+            else if ch == '\b' : out.write("\\b")
+            else if ch == '\f' : out.write("\\f")
+            else if ch == '\n' : out.write("\\n")
+            else if ch == '\r' : out.write("\\r")
+            else if ch == '\t' : out.write("\\t")
+            else {
+                let hex = "0123456789abcdef"
+                out.write("\\u00")
+                out.write_byte(hex[(ch >> 4).to(uint)])
+                out.write_byte(hex[(ch & 0x0f).to(uint)])
+            }
+            start = i + 1
+        }
+        i++
+    }
+    if start < s.bytes : out.write(s.view(start, s.bytes - start))
+    out.write_byte('"')
+}
+
+fn write_json_num_float(out: ByteBuffer, num: float) {
+    if num != num || (num - num) != (num - num) {
+        out.write("null")
+        return
+    }
+    out.write_f64_ascii_shortest(num)
+}
+
+fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    #if T.$is_nullable
+    if !isset(data) {
+        out.write("null")
+        return
+    }
+    write_redacted[PRETTY](data, out, depth, stack)
+    #elif T.$is_type_of(json.Value)
+    json.encode_into(data, out, PRETTY) _
+    #elif T.$is_type_of(time.Duration)
+    write_json_str(out, data.to_string())
+    #elif T.$is_type_of(time.DateTime)
+    write_json_str(out, data.to_iso8601())
+    #elif T.$is_type_of(url.Url)
+    write_json_str(out, data.to_string())
+    #elif T.$is_enum && T.$is_integer
+    out.write_int_ascii(data.to(int))
+    #elif T.$is_enum
+    write_json_str(out, data.to(String))
+    #elif T.$is_type_of(String)
+    write_json_str(out, data)
+    #elif T.$is_bool
+    out.write(data ? "true" : "false")
+    #elif T.$is_integer
+    #if T.$is_signed
+    out.write_int_ascii(data.to(int))
+    #else
+    out.write_uint_ascii(data.to(uint))
+    #end
+    #elif T.$is_float
+    write_json_num_float(out, data.to(float))
+    #elif T.$has_method(write_config_redacted)
+    data.write_config_redacted[PRETTY](out, depth, stack)
+    #elif T.$has_method(to_json_string)
+    write_json_str(out, data.to_json_string())
+    #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
+    json.encode_into(json.from(data), out, PRETTY) _
+    #else
+    if depth >= MAX_DEPTH_CEILING {
+        out.write("\"(too deep)\"")
+        return
+    }
+    #if T.$is_pointer
+    @unsafe
+    let node = data.@cast(ptr).@cast(uint)
+    if stack.contains(node) {
+        out.write("\"(recursion)\"")
+        return
+    }
+    stack.append(node)
+    #end
+
+    out.write_byte('{')
+    let next_depth = depth + 1
+    let idx: uint = 0
+    #loop object data as prop
+    #if prop.$tag("config") != "-"
+    {
+        #if prop.$has_tag("config")
+        let name = prop.$tag("config")
+        #elif prop.$has_tag("json") && prop.$tag("json") != "-"
+        let name = prop.$tag("json")
+        #elif prop.$has_tag("toml") && prop.$tag("toml") != "-"
+        let name = prop.$tag("toml")
+        #elif prop.$has_tag("yaml") && prop.$tag("yaml") != "-"
+        let name = prop.$tag("yaml")
+        #else
+        let name = prop.name
+        #end
+
+        if idx > 0 : out.write_byte(',')
+        idx++
+        #if PRETTY
+        write_json_indent(out, next_depth)
+        #end
+        write_json_str(out, name)
+        #if PRETTY
+        out.write(": ")
+        #else
+        out.write_byte(':')
+        #end
+
+        #if prop.$has_tag("secret")
+        #if prop.$type.$is_nullable
+        if !isset(prop) : out.write("null")
+        else : out.write("\"[REDACTED]\"")
+        #else
+        out.write("\"[REDACTED]\"")
+        #end
+        #else
+        write_redacted[PRETTY](prop, out, next_depth, stack)
+        #end
+    }
+    #end
+    #end
+
+    #if PRETTY
+    if idx > 0 : write_json_indent(out, depth)
+    #end
+    out.write_byte('}')
+
+    #if T.$is_pointer
+    stack.pop_last() _
+    #end
+    #end
+}
+
+fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
+    if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+    #if T.$is_nullable
+    if !isset(data) : return null
+    return redact_value_inner(data, stack, depth)
+    #elif T.$is_type_of(time.Duration)
+    return json.new_string(data.to_string())
+    #elif T.$is_type_of(time.DateTime)
+    return json.new_string(data.to_iso8601())
+    #elif T.$is_type_of(url.Url)
+    return json.new_string(data.to_string())
+    #elif T.$is_enum && T.$is_integer
+    return json.from(data.to(int))
+    #elif T.$is_enum
+    return json.new_string(data.to(String))
+    #elif T.$has_method(to_config_redacted)
+    return data.to_config_redacted(stack, depth)
+    #elif T.$has_method(to_json_string)
+    return json.new_string(data.to_json_string())
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
+    return json.from(data)
+    #else
+    #if T.$is_pointer
+    @unsafe
+    let node = data.@cast(ptr).@cast(uint)
+    if stack.contains(node) : return json.new_string("(recursion)")
+    stack.append(node)
+    #end
+    let out = Map[json.Value]{}
+    #loop object data as prop
+    #if prop.$tag("config") != "-"
+    #if prop.$has_tag("config")
+    let name = prop.$tag("config")
+    #elif prop.$has_tag("json") && prop.$tag("json") != "-"
+    let name = prop.$tag("json")
+    #elif prop.$has_tag("toml") && prop.$tag("toml") != "-"
+    let name = prop.$tag("toml")
+    #elif prop.$has_tag("yaml") && prop.$tag("yaml") != "-"
+    let name = prop.$tag("yaml")
+    #else
+    let name = prop.name
+    #end
+    #if prop.$has_tag("secret")
+    #if prop.$type.$is_nullable
+    if !isset(prop) : out.set(name, null)
+    else : out.set(name, json.new_string("[REDACTED]"))
+    #else
+    out.set(name, json.new_string("[REDACTED]"))
+    #end
+    #else
+    out.set(name, redact_value_inner(prop, stack, depth + 1))
+    #end
+    #end
+    #end
+    #if T.$is_pointer
+    stack.pop_last() _
+    #end
+    return json.new_object(out)
+    #end
+}
+
+extend Array[CONFIG_REDACT_ITEM] {
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        #if CONFIG_REDACT_ITEM.$is_raw_pointer
+        @unsafe
+        #end
+        let result = Array[json.Value]{}
+        each this as item {
+            result.append(redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_array(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        #if CONFIG_REDACT_ITEM.$is_raw_pointer
+        @unsafe
+        #end
+        out.write_byte('[')
+        let next_depth = depth + 1
+        each this as item, i {
+            if i > 0 : out.write_byte(',')
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if this.length > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte(']')
+    }
+}
+
+extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
+    #if CONFIG_REDACT_KEY.$is_type_of(String)
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key, redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_object(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('{')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item, key {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            write_json_str(out, key)
+            #if PRETTY
+            out.write(": ")
+            #else
+            out.write_byte(':')
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte('}')
+    }
+    #elif CONFIG_REDACT_KEY.$is_integer && !CONFIG_REDACT_KEY.$is_enum
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key.to_string(), redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_object(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('{')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item, key {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            out.write_byte('"')
+            #if CONFIG_REDACT_KEY.$is_signed
+            out.write_int_ascii(key.to(int))
+            #else
+            out.write_uint_ascii(key.to(uint))
+            #end
+            out.write_byte('"')
+            #if PRETTY
+            out.write(": ")
+            #else
+            out.write_byte(':')
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte('}')
+    }
+    #end
+}
+
+extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
+    #if CONFIG_FREDACT_KEY.$is_type_of(String)
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key, redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_object(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('{')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item, key {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            write_json_str(out, key)
+            #if PRETTY
+            out.write(": ")
+            #else
+            out.write_byte(':')
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte('}')
+    }
+    #elif CONFIG_FREDACT_KEY.$is_integer && !CONFIG_FREDACT_KEY.$is_enum
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key.to_string(), redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_object(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('{')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item, key {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            out.write_byte('"')
+            #if CONFIG_FREDACT_KEY.$is_signed
+            out.write_int_ascii(key.to(int))
+            #else
+            out.write_uint_ascii(key.to(uint))
+            #end
+            out.write_byte('"')
+            #if PRETTY
+            out.write(": ")
+            #else
+            out.write_byte(':')
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte('}')
+    }
+    #end
+}
+
+extend HashSet[CONFIG_SREDACT_ITEM] {
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Array[json.Value]{}
+        each this as item {
+            result.append(redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_array(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('[')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte(']')
+    }
+}
+
+extend Deque[CONFIG_DREDACT_ITEM] {
+    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
+        let result = Array[json.Value]{}
+        each this as item {
+            result.append(redact_value_inner(item, stack, depth + 1))
+        }
+        return json.new_array(result)
+    }
+
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH_CEILING {
+            out.write("\"(too deep)\"")
+            return
+        }
+        out.write_byte('[')
+        let next_depth = depth + 1
+        let idx: uint = 0
+        each this as item {
+            if idx > 0 : out.write_byte(',')
+            idx++
+            #if PRETTY
+            write_json_indent(out, next_depth)
+            #end
+            write_redacted[PRETTY](item, out, next_depth, stack)
+        }
+        #if PRETTY
+        if idx > 0 : write_json_indent(out, depth)
+        #end
+        out.write_byte(']')
+    }
+}

@@ -1,0 +1,111 @@
+use valk.fs
+use valk.io
+
+/// Default maximum config or `.env` input size in bytes (16 MiB). Pass `0` to disable.
++ value DEFAULT_MAX_FILE_BYTES (16 * 1024 * 1024)
+/// Default maximum number of entries parsed from a `.env` input or config document. Pass `0` to disable.
++ value DEFAULT_MAX_ENTRIES (100_000)
+/// Default maximum expanded value size in bytes for a single `.env` entry (1 MiB). Pass `0` to disable.
++ value DEFAULT_MAX_VALUE_BYTES (1 * 1024 * 1024)
+/// Default maximum nested `${...}` interpolation depth in `.env` values.
++ value DEFAULT_MAX_INTERPOLATION_DEPTH (16)
+/// Default maximum container nesting depth for config merging, decoding, and validation.
++ value DEFAULT_MAX_DEPTH (64)
+/// Hard upper bound on container nesting depth to protect the coroutine stack.
++ value MAX_DEPTH_CEILING (256)
+/// Hard upper bound on `.env` interpolation recursion depth.
++ value MAX_INTERPOLATION_DEPTH_CEILING (64)
+
+/// Safety limits and environment behavior for `.env` parsing and scanning.
++ struct DotenvOptions {
+    /// Maximum input length in bytes (default `DEFAULT_MAX_FILE_BYTES`; `0` disables).
+    + max_bytes: uint (DEFAULT_MAX_FILE_BYTES)
+    /// Maximum number of entries allowed (default `DEFAULT_MAX_ENTRIES`; `0` disables).
+    + max_entries: uint (DEFAULT_MAX_ENTRIES)
+    /// Maximum expanded byte length of any single value (default `DEFAULT_MAX_VALUE_BYTES`; `0` disables).
+    + max_value_bytes: uint (DEFAULT_MAX_VALUE_BYTES)
+    /// Maximum nested `${...}` interpolation depth (default `DEFAULT_MAX_INTERPOLATION_DEPTH`, clamped to `MAX_INTERPOLATION_DEPTH_CEILING`).
+    + max_interpolation_depth: uint (DEFAULT_MAX_INTERPOLATION_DEPTH)
+    /// Whether `${VAR}` interpolation falls back to the process environment (`core.getenv`) when not found in earlier entries or `base_env` (default `true`).
+    + use_process_env: bool (true)
+}
+
+/// Safety limits and environment behavior for `Loader`.
++ struct LoaderOptions {
+    /// Maximum file or input size in bytes (default `DEFAULT_MAX_FILE_BYTES`; `0` disables).
+    + max_file_bytes: uint (DEFAULT_MAX_FILE_BYTES)
+    /// Maximum number of entries parsed per input document (default `DEFAULT_MAX_ENTRIES`; `0` disables).
+    + max_entries: uint (DEFAULT_MAX_ENTRIES)
+    /// Maximum expanded byte length of any single `.env` value (default `DEFAULT_MAX_VALUE_BYTES`; `0` disables).
+    + max_value_bytes: uint (DEFAULT_MAX_VALUE_BYTES)
+    /// Maximum nested `${...}` interpolation depth in `.env` layers (default `DEFAULT_MAX_INTERPOLATION_DEPTH`).
+    + max_interpolation_depth: uint (DEFAULT_MAX_INTERPOLATION_DEPTH)
+    /// Maximum nesting depth for parsing, merging, decoding, and validation (default `DEFAULT_MAX_DEPTH`, clamped to `MAX_DEPTH_CEILING`).
+    + max_depth: uint (DEFAULT_MAX_DEPTH)
+    /// Whether `$tag(env)` lookups and `.env` interpolation may fall back to the process environment (`core.getenv`, default `true`).
+    + use_process_env: bool (true)
+}
+
+fn clamp_depth(depth: uint) uint {
+    if depth == 0 : return DEFAULT_MAX_DEPTH
+    if depth > MAX_DEPTH_CEILING : return MAX_DEPTH_CEILING
+    return depth
+}
+
+fn clamp_interp_depth(depth: uint) uint {
+    if depth == 0 : return DEFAULT_MAX_INTERPOLATION_DEPTH
+    if depth > MAX_INTERPOLATION_DEPTH_CEILING : return MAX_INTERPOLATION_DEPTH_CEILING
+    return depth
+}
+
+fn read_bounded_file(path: String, max_bytes: uint, kind: String) String !Error {
+    let stream = fs.stream(path) ! {
+        throw .io("Cannot read " + kind + " '" + path + "'", "", path)
+    }
+    defer {
+        stream.close() _
+    }
+
+    let out = ByteBuffer.new(4096)
+    let chunk = [u8]{ 0 x 16384 }
+    while true {
+        let want: uint = chunk.length
+        if max_bytes > 0 {
+            if out.length >= max_bytes {
+                let probe = [u8]{ 0 x 1 }
+                let extra = stream.read(probe) ! {
+                    if E == .closed : break
+                    throw .io("Cannot read " + kind + " '" + path + "'", "", path)
+                }
+                if extra > 0 {
+                    throw .io(kind + " '" + path + "' exceeds maximum size of " + max_bytes + " bytes", "", path)
+                }
+                break
+            }
+            let remaining = max_bytes - out.length
+            if remaining < chunk.length : want = remaining + 1
+            if want > chunk.length : want = chunk.length
+        }
+
+        let n = stream.read(chunk.view(0, want)) ! {
+            if E == .closed : break
+            throw .io("Cannot read " + kind + " '" + path + "'", "", path)
+        }
+        if n == 0 : break
+        if max_bytes > 0 && n > max_bytes - out.length {
+            throw .io(kind + " '" + path + "' exceeds maximum size of " + max_bytes + " bytes", "", path)
+        }
+        out.write(chunk.view(0, n))
+    }
+    return out.into_string()
+}
+
+fn copy_buf_into_slice(buf: ByteBuffer, out: local mut &[u8]) uint !io.IoError {
+    if buf.length > out.length : throw .write
+    let i: uint = 0
+    while i < buf.length {
+        out[i] = buf[i]
+        i++
+    }
+    return buf.length
+}

@@ -17,8 +17,14 @@ struct EnvLookup {
     meta: EntryMeta
 }
 
+struct PathHit {
+    found: bool
+    value: json.Value
+    meta: ?EntryMeta
+}
+
 /// Layered configuration builder that merges JSON, TOML, YAML, `.env`, environment variables,
-/// and explicit overrides in priority order (later sources override earlier ones).
+/// typed defaults, and explicit overrides in priority order (later sources override earlier ones).
 ///
 /// Nested objects/tables are deep-merged across layers so overriding a single nested key
 /// (such as `db.port` via an environment variable) preserves sibling keys from earlier files.
@@ -33,13 +39,79 @@ struct EnvLookup {
 + class Loader {
     root: Map[json.Value] (.{})
     meta: Map[EntryMeta] (.{})
+    norm_meta: Map[String] (.{})
     env_values: Map[String] (.{})
     env_meta: Map[EntryMeta] (.{})
     next_layer: uint (1)
+    options: LoaderOptions (LoaderOptions{})
 
-    /// Creates an empty configuration loader.
+    /// Creates an empty configuration loader with default safety limits.
     + static fn new() Loader {
         return Loader{}
+    }
+
+    /// Creates an empty configuration loader with custom `LoaderOptions`.
+    + static fn with_options(options: LoaderOptions) Loader {
+        return Loader { options: options }
+    }
+
+    /// Replaces this loader's `LoaderOptions` and returns `this` for chaining.
+    + fn set_options(options: LoaderOptions) SELF {
+        this.options = options
+        return this
+    }
+
+    /// Controls whether `$tag(env)` lookups and `.env` interpolation may read the process
+    /// environment (`core.getenv`). Set to `false` for hermetic loading in tests or sandboxes.
+    + fn use_process_env(enabled: bool) SELF {
+        this.options.use_process_env = enabled
+        return this
+    }
+
+    /// Clears all merged values, provenance metadata, and captured environment variables while
+    /// preserving `options`, allowing this `Loader` to be reused.
+    + fn clear() SELF {
+        this.root.clear()
+        this.meta.clear()
+        this.norm_meta.clear()
+        this.env_values.clear()
+        this.env_meta.clear()
+        this.next_layer = 1
+        return this
+    }
+
+    /// Returns an independent deep copy of this loader so callers can branch a shared base
+    /// configuration across tests or requests without mutating the original.
+    + fn clone() Loader {
+        let depth_limit = clamp_depth(this.options.max_depth)
+        let copy = Loader {
+            root: clone_json_map(this.root, 0, depth_limit)
+            next_layer: this.next_layer
+            options: this.options
+        }
+        each this.meta as m, k {
+            copy.meta.set(k, EntryMeta {
+                source: m.source
+                layer: m.layer
+                coerce: m.coerce
+                is_override: m.is_override
+            })
+        }
+        each this.norm_meta as v, k {
+            copy.norm_meta.set(k, v)
+        }
+        each this.env_values as v, k {
+            copy.env_values.set(k, v)
+        }
+        each this.env_meta as m, k {
+            copy.env_meta.set(k, EntryMeta {
+                source: m.source
+                layer: m.layer
+                coerce: m.coerce
+                is_override: m.is_override
+            })
+        }
+        return copy
     }
 
     fn bump_layer() uint {
@@ -48,10 +120,32 @@ struct EnvLookup {
         return id
     }
 
+    fn dotenv_options() DotenvOptions {
+        return DotenvOptions {
+            max_bytes: this.options.max_file_bytes
+            max_entries: this.options.max_entries
+            max_value_bytes: this.options.max_value_bytes
+            max_interpolation_depth: this.options.max_interpolation_depth
+            use_process_env: this.options.use_process_env
+        }
+    }
+
+    fn set_meta_entry(path: String, m: EntryMeta) {
+        this.meta.set(path, m)
+        this.norm_meta.set(normalize_key(path), path)
+    }
+
     /// Parses JSON text and deep-merges it as the next configuration layer.
     + fn add_json(text: String, source: String ("json")) SELF !Error {
-        let doc = json.decode(text) ! {
-            throw .syntax(E.message, source, line_at_offset(text, E.at_index))
+        return this.add_json_bytes(text, source) !>
+    }
+
+    /// Parses JSON directly from a borrowed byte slice (`local &[u8]`, `String`, or `ByteBuffer`)
+    /// and deep-merges it as the next configuration layer.
+    + fn add_json_bytes(data: local &[u8], source: String ("json")) SELF !Error {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let doc = json.decode(data, max_depth, this.options.max_file_bytes, this.options.max_entries) ! {
+            throw .syntax(E.message, source, line_at_offset_bytes(data, E.at_index))
         }
         if !doc.is_object {
             throw .type("Top-level JSON config must be an object", "", source)
@@ -62,7 +156,7 @@ struct EnvLookup {
             coerce: false
             is_override: false
         }
-        merge_object(this.root, doc.object, "", this.meta, m)
+        merge_object(this.root, doc.object, "", this.meta, this.norm_meta, m, 0, max_depth, false) !>
         return this
     }
 
@@ -70,14 +164,21 @@ struct EnvLookup {
     ///
     /// When `required` is `false` and the file does not exist, this is a no-op.
     + fn add_json_file(path: String, required: bool (true)) SELF !Error {
-        let text = read_config_file(path, required) !>
+        let text = read_config_file(path, required, this.options.max_file_bytes) !>
         if !isset(text) : return this
         return this.add_json(text, path) !>
     }
 
     /// Parses TOML text and deep-merges it as the next configuration layer.
     + fn add_toml(text: String, source: String ("toml")) SELF !Error {
-        let doc = toml.decode(text) ! {
+        return this.add_toml_bytes(text, source) !>
+    }
+
+    /// Parses TOML directly from a borrowed byte slice (`local &[u8]`, `String`, or `ByteBuffer`)
+    /// and deep-merges it as the next configuration layer.
+    + fn add_toml_bytes(data: local &[u8], source: String ("toml")) SELF !Error {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let doc = toml.decode(data, max_depth, this.options.max_file_bytes, this.options.max_entries) ! {
             throw .syntax(E.message, source, E.line)
         }
         if !doc.is_object {
@@ -89,7 +190,7 @@ struct EnvLookup {
             coerce: false
             is_override: false
         }
-        merge_object(this.root, doc.object, "", this.meta, m)
+        merge_object(this.root, doc.object, "", this.meta, this.norm_meta, m, 0, max_depth, false) !>
         return this
     }
 
@@ -97,7 +198,7 @@ struct EnvLookup {
     ///
     /// When `required` is `false` and the file does not exist, this is a no-op.
     + fn add_toml_file(path: String, required: bool (true)) SELF !Error {
-        let text = read_config_file(path, required) !>
+        let text = read_config_file(path, required, this.options.max_file_bytes) !>
         if !isset(text) : return this
         return this.add_toml(text, path) !>
     }
@@ -106,7 +207,21 @@ struct EnvLookup {
     ///
     /// An empty or null YAML document is treated as an empty layer.
     + fn add_yaml(text: String, source: String ("yaml")) SELF !Error {
-        let doc = yaml.decode(text) ! {
+        return this.add_yaml_bytes(text, source) !>
+    }
+
+    /// Parses YAML directly from a borrowed byte slice (`local &[u8]`, `String`, or `ByteBuffer`)
+    /// and deep-merges it as the next configuration layer.
+    ///
+    /// An empty or null YAML document is treated as an empty layer.
+    + fn add_yaml_bytes(data: local &[u8], source: String ("yaml")) SELF !Error {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let yopts = yaml.DecodeOptions {
+            max_depth: max_depth
+            max_input_bytes: this.options.max_file_bytes
+            max_nodes: this.options.max_entries
+        }
+        let doc = yaml.decode_bytes(data, yopts) ! {
             throw .syntax(E.message, source, E.line)
         }
         if doc.is_null : return this
@@ -119,7 +234,7 @@ struct EnvLookup {
             coerce: false
             is_override: false
         }
-        merge_object(this.root, doc.object, "", this.meta, m)
+        merge_object(this.root, doc.object, "", this.meta, this.norm_meta, m, 0, max_depth, false) !>
         return this
     }
 
@@ -127,7 +242,7 @@ struct EnvLookup {
     ///
     /// When `required` is `false` and the file does not exist, this is a no-op.
     + fn add_yaml_file(path: String, required: bool (true)) SELF !Error {
-        let text = read_config_file(path, required) !>
+        let text = read_config_file(path, required, this.options.max_file_bytes) !>
         if !isset(text) : return this
         return this.add_yaml(text, path) !>
     }
@@ -137,7 +252,13 @@ struct EnvLookup {
     /// Every parsed key is also stored for `$tag(env: "KEY")` lookups. Keys matching `prefix`
     /// are split on `separator` (default `"__"`) and lowercased into nested config paths.
     + fn add_dotenv(text: String, prefix: String (""), separator: String ("__"), source: String (".env")) SELF !Error {
-        let values = parse_dotenv_with_source(text, source) !>
+        return this.add_dotenv_bytes(text, prefix, separator, source) !>
+    }
+
+    /// Parses `.env` bytes (`local &[u8]`, `String`, or `ByteBuffer`) and merges its entries as
+    /// the next configuration layer.
+    + fn add_dotenv_bytes(data: local &[u8], prefix: String (""), separator: String ("__"), source: String (".env")) SELF !Error {
+        let values = parse_dotenv_core(data, this.env_values, this.dotenv_options(), source) !>
         return this.add_env_map(values, prefix, separator, source)
     }
 
@@ -145,7 +266,7 @@ struct EnvLookup {
     ///
     /// Defaults to optional (`required: false`), so a missing `.env` file is silently skipped.
     + fn add_dotenv_file(path: String (".env"), required: bool (false), prefix: String (""), separator: String ("__")) SELF !Error {
-        let text = read_config_file(path, required) !>
+        let text = read_config_file(path, required, this.options.max_file_bytes) !>
         if !isset(text) : return this
         return this.add_dotenv(text, prefix, separator, path) !>
     }
@@ -176,10 +297,14 @@ struct EnvLookup {
 
     /// Adds a map of environment-style variables as the next configuration layer.
     ///
+    /// Keys are applied in ascending sorted order so conflicting paths resolve deterministically.
     /// Behaves like `add_env` without reading the global process environment.
     + fn add_env_map(values: Map[String], prefix: String (""), separator: String ("__"), source: String ("env")) SELF {
         let layer = this.bump_layer()
-        each values as val, key {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let sorted_keys = sorted_string_keys(values)
+        each sorted_keys as key {
+            let val = values.get(key) !? ""
             let entry_source = source + ":" + key
             let env_m = EntryMeta {
                 source: entry_source
@@ -196,27 +321,50 @@ struct EnvLookup {
 
             let segments = split_env_segments(rest, separator)
             if segments.length == 0 : continue
-            set_path_value(this.root, segments, json.new_string(val), this.meta, env_m)
+            set_path_value(this.root, segments, json.new_string(val), this.meta, this.norm_meta, env_m, max_depth)
         }
         return this
     }
 
     /// Merges a map of string overrides (for example from CLI flags) as the next layer.
     ///
-    /// Keys are split by `separator` (default `"."`) into nested paths unless `separator` is empty.
+    /// Keys are applied in ascending sorted order and split by `separator` (default `"."`)
+    /// into nested paths unless `separator` is empty.
     + fn add_map(values: Map[String], separator: String (".")) SELF {
         let layer = this.bump_layer()
+        let max_depth = clamp_depth(this.options.max_depth)
         let m = EntryMeta {
             source: "override"
             layer: layer
             coerce: true
             is_override: true
         }
-        each values as val, key {
+        let sorted_keys = sorted_string_keys(values)
+        each sorted_keys as key {
+            let val = values.get(key) !? ""
             let segments = split_key_segments(key, separator)
             if segments.length == 0 : continue
-            set_path_value(this.root, segments, json.new_string(val), this.meta, m)
+            set_path_value(this.root, segments, json.new_string(val), this.meta, this.norm_meta, m, max_depth)
         }
+        return this
+    }
+
+    /// Seeds the loader with default values extracted from a typed Valk class or struct `obj`.
+    ///
+    /// Honors `$tag(config: "name")` (with fallback to `json`, `toml`, `yaml`, `prop.name`) and
+    /// skips `$tag(config: "-")` fields. Unlike `redact_value`, secret fields keep their values.
+    + fn add_defaults(obj: $T, source: String ("defaults")) SELF {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let stack = Array[uint]{}
+        let val = config_to_json_value(obj, stack, 0, max_depth)
+        if !val.is_object : return this
+        let m = EntryMeta {
+            source: source
+            layer: this.bump_layer()
+            coerce: false
+            is_override: false
+        }
+        merge_object(this.root, val.object, "", this.meta, this.norm_meta, m, 0, max_depth, false) _
         return this
     }
 
@@ -224,54 +372,208 @@ struct EnvLookup {
     + fn set(key: String, value: String) SELF {
         let segments = split_key_segments(key, ".")
         if segments.length == 0 : return this
+        let max_depth = clamp_depth(this.options.max_depth)
         let m = EntryMeta {
             source: "override"
             layer: this.bump_layer()
             coerce: true
             is_override: true
         }
-        set_path_value(this.root, segments, json.new_string(value), this.meta, m)
+        set_path_value(this.root, segments, json.new_string(value), this.meta, this.norm_meta, m, max_depth)
         return this
     }
 
     /// Sets a typed `json.Value` override at dotted path `key`.
+    ///
+    /// Object values are deep-merged into any existing object at `key` with recursive provenance
+    /// metadata updates; scalar/array values replace the target and prune stale child metadata.
     + fn set_value(key: String, value: json.Value) SELF {
         let segments = split_key_segments(key, ".")
         if segments.length == 0 : return this
+        let max_depth = clamp_depth(this.options.max_depth)
         let m = EntryMeta {
             source: "override"
             layer: this.bump_layer()
             coerce: false
             is_override: true
         }
-        set_path_value(this.root, segments, value, this.meta, m)
+        set_path_value(this.root, segments, value, this.meta, this.norm_meta, m, max_depth)
         return this
     }
 
-    /// Returns the merged configuration tree as a `json.Value`.
+    /// Returns a deep-cloned `json.Value` snapshot of the merged configuration tree.
     + fn value() json.Value {
-        return json.new_object(this.root)
+        let max_depth = clamp_depth(this.options.max_depth)
+        return json.new_object(clone_json_map(this.root, 0, max_depth))
     }
 
     /// Returns the source label that last wrote `path`, or `null` when absent.
     + fn source_of(path: String) ?String {
         let m = this.meta.get(path) ! {
-            let norm = normalize_key(path)
-            each this.meta as entry, k {
-                if normalize_key(k) == norm : return entry.source
+            let canonical = this.norm_meta.get(normalize_key(path)) !? null
+            if isset(canonical) {
+                let cm = this.meta.get(canonical) !? null
+                if isset(cm) : return cm.source
             }
             return null
         }
         return m.source
     }
 
+    /// Returns whether dotted path `path` exists in the merged configuration tree.
+    + fn has(path: String) bool {
+        return this.lookup_path(path).found
+    }
+
+    /// Returns a cloned `json.Value` at dotted path `path`, or `null` when absent.
+    + fn get(path: String) ?json.Value {
+        let hit = this.lookup_path(path)
+        if !hit.found : return null
+        return clone_json_value(hit.value, 0, clamp_depth(this.options.max_depth))
+    }
+
+    /// Returns the string value at dotted path `path`, or `null` when absent or not a string.
+    + fn get_string(path: String) ?String {
+        let hit = this.lookup_path(path)
+        if !hit.found || !hit.value.is_string : return null
+        return hit.value.string
+    }
+
+    /// Returns the integer value at dotted path `path`, coercing strings from env/override layers,
+    /// or `null` when absent or not a valid integer.
+    + fn get_int(path: String) ?int {
+        let hit = this.lookup_path(path)
+        if !hit.found : return null
+        if hit.value.is_number {
+            return hit.value.int_value() !? null
+        }
+        if meta_coerce(hit.meta) && hit.value.is_string {
+            return hit.value.string.trim().to_int() !? null
+        }
+        return null
+    }
+
+    /// Returns the floating-point value at dotted path `path`, coercing strings from env/override
+    /// layers, or `null` when absent or not a valid number.
+    + fn get_float(path: String) ?float {
+        let hit = this.lookup_path(path)
+        if !hit.found : return null
+        if hit.value.is_number : return hit.value.float
+        if meta_coerce(hit.meta) && hit.value.is_string {
+            return hit.value.string.trim().to_float() !? null
+        }
+        return null
+    }
+
+    /// Returns the boolean value at dotted path `path`, coercing strings from env/override layers,
+    /// or `null` when absent or not a valid boolean.
+    + fn get_bool(path: String) ?bool {
+        let hit = this.lookup_path(path)
+        if !hit.found : return null
+        if hit.value.is_bool : return hit.value.bool
+        if meta_coerce(hit.meta) && hit.value.is_string {
+            return parse_bool_string(hit.value.string)
+        }
+        return null
+    }
+
+    /// Returns all leaf dotted key paths present in the merged configuration tree in sorted order.
+    + fn keys() Array[String] {
+        let out = Array[String]{}
+        collect_leaf_keys(this.root, "", out, 0, clamp_depth(this.options.max_depth))
+        out.sort()
+        return out
+    }
+
     /// Decodes the merged configuration into a class or struct `T`.
+    ///
+    /// If `T` (or any nested decoded type) defines a `validate()` method, it is invoked after
+    /// decoding and any error thrown is surfaced as a `.type` (or `.missing`/custom `Error`).
     + fn load[T]() T !Error {
-        return value_to[T](this, json.new_object(this.root), "", "", null, false) !>
+        let max_depth = clamp_depth(this.options.max_depth)
+        return value_to[T](this, json.new_object(this.root), "", "", null, false, 0, max_depth) !>
+    }
+
+    /// Decodes the merged configuration into `T`, failing with `.type` if any unrecognized key is
+    /// present in the configuration tree.
+    + fn load_strict[T]() T !Error {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let unknowns = Array[String]{}
+        collect_unknown_keys[T](json.new_object(this.root), "", unknowns, 0, max_depth)
+        if unknowns.length > 0 {
+            unknowns.sort()
+            let bad = unknowns.get(0) !? ""
+            let src = this.source_of(bad) ?? ""
+            throw .type(format_path_source(bad, src) + " is an unknown config key", bad, src)
+        }
+        return value_to[T](this, json.new_object(this.root), "", "", null, false, 0, max_depth) !>
+    }
+
+    /// Returns all dotted key paths in the merged configuration that do not match any field in `T`.
+    + fn unknown_keys[T]() Array[String] {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let unknowns = Array[String]{}
+        collect_unknown_keys[T](json.new_object(this.root), "", unknowns, 0, max_depth)
+        unknowns.sort()
+        return unknowns
+    }
+
+    /// Validates the merged configuration against `T` and returns all errors found instead of
+    /// stopping at the first failure.
+    ///
+    /// Set `strict` to `true` to also report unrecognized configuration keys as `.type` errors.
+    + fn validate[T](strict: bool (false)) Array[Error] {
+        let max_depth = clamp_depth(this.options.max_depth)
+        let errs = Array[Error]{}
+        if strict {
+            let unknowns = Array[String]{}
+            collect_unknown_keys[T](json.new_object(this.root), "", unknowns, 0, max_depth)
+            unknowns.sort()
+            each unknowns as bad {
+                let src = this.source_of(bad) ?? ""
+                errs.append(.type(format_path_source(bad, src) + " is an unknown config key", bad, src))
+            }
+        }
+        validate_value_to[T](this, json.new_object(this.root), "", "", null, false, 0, max_depth, errs)
+        return errs
+    }
+
+    fn lookup_path(path: String) PathHit {
+        let segments = split_key_segments(path, ".")
+        if segments.length == 0 {
+            return PathHit { found: false, value: null, meta: null }
+        }
+        let cur = this.root
+        let meta_path = ""
+        let last = segments.length - 1
+        each segments as seg, i {
+            let matched = find_matching_key(cur, seg)
+            if !isset(matched) {
+                return PathHit { found: false, value: null, meta: null }
+            }
+            meta_path = meta_path.is_empty() ? matched : meta_path + "." + matched
+            let v = cur.get(matched) !? null
+            if i == last {
+                let m = this.meta.get(meta_path) !? null
+                return PathHit { found: true, value: v, meta: m }
+            }
+            if !v.is_object {
+                return PathHit { found: false, value: null, meta: null }
+            }
+            cur = v.object
+        }
+        return PathHit { found: false, value: null, meta: null }
     }
 
     fn resolve_env_tag(env_name: String, has_tree: bool, tree_meta: ?EntryMeta) EnvLookup {
         let val = this.env_values.get(env_name) ! {
+            if !this.options.use_process_env {
+                return EnvLookup {
+                    found: false
+                    value: ""
+                    meta: EntryMeta { source: "", layer: 0, coerce: true, is_override: false }
+                }
+            }
             let proc_val = core.getenv(env_name) ! {
                 return EnvLookup {
                     found: false
@@ -332,61 +634,177 @@ struct EnvLookup {
     return loader.load[T]() !>
 }
 
-fn read_config_file(path: String, required: bool) ?String !Error {
+fn read_config_file(path: String, required: bool, max_bytes: uint) ?String !Error {
     if !fs.exists(path) {
         if !required : return null
         throw .io("Config file not found: '" + path + "'", "", path)
     }
-    let text = fs.read(path) ! {
-        throw .io("Cannot read config file '" + path + "'", "", path)
-    }
-    return text
+    return read_bounded_file(path, max_bytes, "Config file") !>
 }
 
-fn merge_object(target: Map[json.Value], incoming: Map[json.Value], prefix: String, meta_map: Map[EntryMeta], meta: EntryMeta) {
+fn merge_object(
+    target: Map[json.Value],
+    incoming: Map[json.Value],
+    prefix: String,
+    meta_map: Map[EntryMeta],
+    norm_meta: Map[String],
+    meta: EntryMeta,
+    depth: uint,
+    max_depth: uint,
+    clone_leaves: bool
+) !Error {
+    if depth >= max_depth {
+        throw .syntax("Configuration nesting exceeds maximum depth of " + max_depth, meta.source, 0)
+    }
+    let target_had_keys = target.length > 0
     each incoming as val, key {
-        let existing_key = find_matching_key(target, key) ?? key
+        let existing_key = find_merge_key(target, incoming, key, target_had_keys)
         let full_path = prefix.is_empty() ? existing_key : prefix + "." + existing_key
+        let cur = target.get(existing_key) !? null
         if val.is_object {
-            let cur = target.get(existing_key) !? null
             if cur.is_object {
                 meta_map.set(full_path, meta)
-                merge_object(cur.object, val.object, full_path, meta_map, meta)
+                norm_meta.set(normalize_key(full_path), full_path)
+                merge_object(cur.object, val.object, full_path, meta_map, norm_meta, meta, depth + 1, max_depth, clone_leaves) !>
                 continue
             }
             let fresh = Map[json.Value]{}
             target.set(existing_key, json.new_object(fresh))
             meta_map.set(full_path, meta)
-            merge_object(fresh, val.object, full_path, meta_map, meta)
+            norm_meta.set(normalize_key(full_path), full_path)
+            merge_object(fresh, val.object, full_path, meta_map, norm_meta, meta, depth + 1, max_depth, clone_leaves) !>
             continue
         }
-        target.set(existing_key, val)
+        if cur.is_object {
+            prune_subtree_meta(cur.object, full_path, meta_map, norm_meta, depth + 1, max_depth)
+        }
+        let stored = clone_leaves ? clone_json_value(val, depth + 1, max_depth) : val
+        target.set(existing_key, stored)
         meta_map.set(full_path, meta)
+        norm_meta.set(normalize_key(full_path), full_path)
     }
 }
 
-fn set_path_value(root: Map[json.Value], segments: Array[String], val: json.Value, meta_map: Map[EntryMeta], meta: EntryMeta) {
+fn set_path_value(
+    root: Map[json.Value],
+    segments: Array[String],
+    val: json.Value,
+    meta_map: Map[EntryMeta],
+    norm_meta: Map[String],
+    meta: EntryMeta,
+    max_depth: uint
+) {
+    if segments.length == 0 : return
+    if segments.length > max_depth : return
     let cur = root
     let path = ""
     let last = segments.length - 1
     each segments as seg, i {
         let key = find_matching_key(cur, seg) ?? seg
         path = path.is_empty() ? key : path + "." + key
+        let existing = cur.get(key) !? null
         if i == last {
-            cur.set(key, val)
+            if val.is_object {
+                if existing.is_object {
+                    meta_map.set(path, meta)
+                    norm_meta.set(normalize_key(path), path)
+                    merge_object(existing.object, val.object, path, meta_map, norm_meta, meta, i + 1, max_depth, true) _
+                } else {
+                    let fresh = Map[json.Value]{}
+                    cur.set(key, json.new_object(fresh))
+                    meta_map.set(path, meta)
+                    norm_meta.set(normalize_key(path), path)
+                    merge_object(fresh, val.object, path, meta_map, norm_meta, meta, i + 1, max_depth, true) _
+                }
+                return
+            }
+            if existing.is_object {
+                prune_subtree_meta(existing.object, path, meta_map, norm_meta, i + 1, max_depth)
+            }
+            cur.set(key, clone_json_value(val, i + 1, max_depth))
             meta_map.set(path, meta)
+            norm_meta.set(normalize_key(path), path)
             return
         }
-        let existing = cur.get(key) !? null
         if existing.is_object {
             cur = existing.object
         } else {
             let next_map = Map[json.Value]{}
             cur.set(key, json.new_object(next_map))
             meta_map.set(path, meta)
+            norm_meta.set(normalize_key(path), path)
             cur = next_map
         }
     }
+}
+
+fn prune_subtree_meta(
+    obj: Map[json.Value],
+    prefix: String,
+    meta_map: Map[EntryMeta],
+    norm_meta: Map[String],
+    depth: uint,
+    max_depth: uint
+) {
+    if depth > max_depth : return
+    each obj as child, key {
+        let child_path = prefix.is_empty() ? key : prefix + "." + key
+        if child.is_object {
+            prune_subtree_meta(child.object, child_path, meta_map, norm_meta, depth + 1, max_depth)
+        }
+        meta_map.remove(child_path)
+        let norm_child = normalize_key(child_path)
+        let mapped = norm_meta.get(norm_child) !? null
+        if isset(mapped) && mapped == child_path {
+            norm_meta.remove(norm_child)
+        }
+    }
+}
+
+fn clone_json_map(map: Map[json.Value], depth: uint, max_depth: uint) Map[json.Value] {
+    let out = Map[json.Value]{}
+    if depth >= max_depth : return out
+    each map as val, key {
+        out.set(key, clone_json_value(val, depth + 1, max_depth))
+    }
+    return out
+}
+
+fn clone_json_value(val: json.Value, depth: uint, max_depth: uint) json.Value {
+    if depth >= max_depth : return null
+    if val.is_object {
+        return json.new_object(clone_json_map(val.object, depth, max_depth))
+    }
+    if val.is_array {
+        let src = val.array
+        let arr = Array[json.Value].new(src.length)
+        each src as item {
+            arr.append(clone_json_value(item, depth + 1, max_depth))
+        }
+        return json.new_array(arr)
+    }
+    return val
+}
+
+fn collect_leaf_keys(map: Map[json.Value], prefix: String, out: Array[String], depth: uint, max_depth: uint) {
+    if depth >= max_depth : return
+    each map as val, key {
+        let path = prefix.is_empty() ? key : prefix + "." + key
+        if val.is_object && val.object.length > 0 {
+            collect_leaf_keys(val.object, path, out, depth + 1, max_depth)
+        } else {
+            out.append(path)
+        }
+    }
+}
+
+fn sorted_string_keys(map: Map[String]) Array[String] {
+    let keys = Array[String].new(map.length)
+    each map as _, k {
+        keys.append(k)
+    }
+    keys.sort()
+    return keys
 }
 
 fn split_env_segments(rest: String, separator: String) Array[String] {
@@ -418,24 +836,45 @@ fn split_key_segments(key: String, separator: String) Array[String] {
     return out
 }
 
+fn find_merge_key(target: Map[json.Value], incoming: Map[json.Value], wanted: String, target_had_keys: bool) String {
+    if !target_had_keys : return wanted
+    if target.has(wanted) : return wanted
+    each target as _, k {
+        if !incoming.has(k) && keys_equal_normalized(k, wanted) : return k
+    }
+    return wanted
+}
+
 fn find_matching_key(map: Map[json.Value], wanted: String) ?String {
     if map.has(wanted) : return wanted
-    let norm = normalize_key(wanted)
     each map as _, k {
-        if normalize_key(k) == norm : return k
+        if keys_equal_normalized(k, wanted) : return k
     }
     return null
+}
+
+fn norm_ascii_byte(ch: u8) u8 $inline {
+    if ch >= 'A' && ch <= 'Z' : return ch + 32
+    if ch == '-' : return '_'
+    return ch
+}
+
+fn keys_equal_normalized(a: String, b: String) bool {
+    if a.bytes != b.bytes : return false
+    let i: uint = 0
+    while i < a.bytes {
+        if norm_ascii_byte(a[i]) != norm_ascii_byte(b[i]) : return false
+        i++
+    }
+    return true
 }
 
 fn normalize_key(key: String) String {
     let out = ByteBuffer.new(key.bytes)
     let i: uint = 0
     while i < key.bytes {
-        let ch = key[i]
-        if ch >= 'A' && ch <= 'Z' : out.write_byte(ch + 32)
-        else if ch == '-' : out.write_byte('_')
-        else : out.write_byte(ch)
+        out.write_byte(norm_ascii_byte(key[i]))
         i++
     }
-    return out.to_string()
+    return out.into_string()
 }

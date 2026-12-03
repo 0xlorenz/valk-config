@@ -1,40 +1,137 @@
 use valk.core
 use valk.fs
+use valk.io
 
-class DotenvReader {
-    text: String
-    pos: uint (0)
-    line: uint (1)
-    source: String (".env")
+- type DotenvBytes (local &[u8])
 
-    fn done() bool {
-        return this.pos >= this.text.bytes
+enum InterpMod {
+    none
+    default_empty
+    default_unset
+    alt_nonempty
+    alt_set
+    err_empty
+    err_unset
+}
+
+global dotenv_format_scratch: ByteBuffer (.new(1024))
+global dotenv_format_scratch_busy: bool (false)
+
+/// A single `.env` entry yielded by `DotenvScanner.next()`.
+///
+/// `key` and `value` are borrowed byte slices (`local &[u8]`). When a key or value requires no
+/// escaping, CRLF normalization, or variable interpolation, its slice points directly into the
+/// input buffer with zero allocations. Otherwise `value` points into the scanner's reusable
+/// scratch buffer and is overwritten on the next call to `next()`.
++ local struct DotenvEntry {
+    /// The parsed variable name.
+    + key: local &[u8]
+    /// The parsed variable value.
+    + value: local &[u8]
+    /// 1-based line number where this entry started.
+    + line: uint
+
+    /// Copies `key` into an owned `String`.
+    + fn key_string() String {
+        return this.key.to_string()
     }
 
-    fn peek() u8 {
-        if this.pos >= this.text.bytes : return 0
-        return this.text[this.pos]
+    /// Copies `value` into an owned `String`.
+    + fn value_string() String {
+        return this.value.to_string()
+    }
+}
+
+/// Zero-copy, pull-based streaming `.env` scanner over a borrowed byte slice (`local &[u8]`,
+/// `String`, or `ByteBuffer`).
+///
+/// Yields borrowed `DotenvEntry` slices for simple entries without heap allocations, reusing a
+/// single internal `ByteBuffer` for escaped, multiline-CRLF, or interpolated values.
+/// Enforces all limits configured in `DotenvOptions`.
+///
+/// ```valk
+/// let scanner = config.DotenvScanner.new(text) ! panic(E.message)
+/// while true {
+///     let entry = scanner.next() ! panic(E.message)
+///     if !isset(entry) : break
+///     println(entry.key_string() + "=" + entry.value_string())
+/// }
+/// ```
++ local struct DotenvScanner {
+    - data: local &[u8]
+    - pos: uint (0)
+    - cur_line: uint (1)
+    - source: String (".env")
+    - options: DotenvOptions
+    - max_interp_depth: uint (DEFAULT_MAX_INTERPOLATION_DEPTH)
+    - entry_count: uint (0)
+    - scratch: ByteBuffer (.new(64))
+    - known: ?Map[String] (null)
+    - base_env: ?Map[String] (null)
+
+    /// Creates a streaming scanner over `input` (accepts `String`, `ByteBuffer`, or `local &[u8]`).
+    + static fn new(input: local &[u8], options: DotenvOptions (DotenvOptions{}), base_env: ?Map[String] (null), source: String (".env")) DotenvScanner !Error {
+        if options.max_bytes > 0 && input.length > options.max_bytes {
+            throw .syntax(".env input exceeds maximum size of " + options.max_bytes + " bytes", source, 1)
+        }
+        let body = has_utf8_bom_bytes(input) ? input.view(3, input.length - 3) : input
+        let known: ?Map[String] = bytes_contain_interp(body) ? Map[String]{} : null
+        return DotenvScanner {
+            data: body
+            source: source
+            options: options
+            max_interp_depth: clamp_interp_depth(options.max_interpolation_depth)
+            known: known
+            base_env: base_env
+        }
     }
 
-    fn peek_at(offset: uint) u8 {
-        let idx = this.pos + offset
-        if idx >= this.text.bytes : return 0
-        return this.text[idx]
+    /// Current 1-based line number of the scanner cursor.
+    + get line: uint {
+        return this.cur_line
     }
 
-    fn next() u8 {
-        let ch = this.peek()
-        if this.pos < this.text.bytes {
-            this.pos++
-            if ch == '\n' : this.line++
+    /// Number of entries yielded so far.
+    + get count: uint {
+        return this.entry_count
+    }
+
+    /// Whether the scanner has reached the end of input.
+    + get done: bool {
+        return this.pos >= this.data.length
+    }
+
+    fn remaining() uint $inline {
+        if this.pos >= this.data.length : return 0
+        return this.data.length - this.pos
+    }
+
+    fn peek() u8 $inline {
+        if this.pos >= this.data.length : return 0
+        return this.data[this.pos]
+    }
+
+    fn peek_at(offset: uint) u8 $inline {
+        if offset >= this.remaining() : return 0
+        return this.data[this.pos + offset]
+    }
+
+    fn next_byte() u8 $inline {
+        if this.pos >= this.data.length : return 0
+        let ch = this.data[this.pos]
+        this.pos++
+        if ch == '\n' {
+            this.cur_line++
+        } else if ch == '\r' && this.peek() != '\n' {
+            this.cur_line++
         }
         return ch
     }
 
     fn skip_hspaces() bool {
         let skipped = false
-        while !this.done() {
-            let ch = this.peek()
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
             if ch == ' ' || ch == '\t' {
                 this.pos++
                 skipped = true
@@ -46,30 +143,637 @@ class DotenvReader {
     }
 
     fn skip_to_eol() {
-        while !this.done() {
-            let ch = this.next()
-            if ch == '\n' : break
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == '\r' {
+                this.pos++
+                if this.pos < this.data.length && this.data[this.pos] == '\n' {
+                    this.pos++
+                }
+                this.cur_line++
+                return
+            }
+            if ch == '\n' {
+                this.pos++
+                this.cur_line++
+                return
+            }
+            this.pos++
         }
     }
 
     fn consume_eol() bool {
-        if this.done() : return true
-        if this.peek() == '\r' && this.peek_at(1) == '\n' {
-            this.pos += 2
-            this.line++
+        if this.pos >= this.data.length : return true
+        let ch = this.data[this.pos]
+        if ch == '\r' {
+            this.pos++
+            if this.pos < this.data.length && this.data[this.pos] == '\n' {
+                this.pos++
+            }
+            this.cur_line++
             return true
         }
-        if this.peek() == '\n' {
+        if ch == '\n' {
             this.pos++
-            this.line++
+            this.cur_line++
             return true
         }
         return false
     }
 
     fn fail(message: String, at_line: uint (0)) !Error {
-        let ln = at_line == 0 ? this.line : at_line
+        let ln = at_line == 0 ? this.cur_line : at_line
         throw .syntax(message, this.source, ln)
+    }
+
+    fn has_export_prefix() bool {
+        if this.remaining() < 7 : return false
+        if this.data[this.pos] != 'e'
+            || this.data[this.pos + 1] != 'x'
+            || this.data[this.pos + 2] != 'p'
+            || this.data[this.pos + 3] != 'o'
+            || this.data[this.pos + 4] != 'r'
+            || this.data[this.pos + 5] != 't' {
+            return false
+        }
+        let after = this.data[this.pos + 6]
+        if after != ' ' && after != '\t' : return false
+
+        // Look past horizontal whitespace: `export = literal` is a key named `export`, not a keyword prefix
+        let i = this.pos + 7
+        while i < this.data.length && (this.data[i] == ' ' || this.data[i] == '\t') {
+            i++
+        }
+        if i >= this.data.length : return false
+        let next = this.data[i]
+        return next != '=' && next != '\n' && next != '\r' && next != '#'
+    }
+
+    fn check_value_len(len: uint, start_line: uint) !Error {
+        let limit = this.options.max_value_bytes
+        if limit > 0 && len > limit {
+            this.fail(".env value exceeds maximum size of " + limit + " bytes", start_line) !>
+        }
+    }
+
+    fn check_append(out: ByteBuffer, add_len: uint, start_line: uint) !Error {
+        let limit = this.options.max_value_bytes
+        if limit > 0 && (out.length > limit || add_len > limit - out.length) {
+            this.fail(".env value exceeds maximum size of " + limit + " bytes", start_line) !>
+        }
+    }
+
+    fn write_byte_checked(out: ByteBuffer, b: u8, start_line: uint) !Error {
+        this.check_append(out, 1, start_line) !>
+        out.write_byte(b)
+    }
+
+    fn write_str_checked(out: ByteBuffer, s: String, start_line: uint) !Error {
+        this.check_append(out, s.bytes, start_line) !>
+        out.write(s)
+    }
+
+    fn lookup_var(name: String) ?String {
+        let known = this.known
+        if isset(known) {
+            let v = known.get(name) !? null
+            if isset(v) : return v
+        }
+        let base_env = this.base_env
+        if isset(base_env) {
+            let v = base_env.get(name) !? null
+            if isset(v) : return v
+        }
+        if this.options.use_process_env {
+            return core.getenv(name) !? null
+        }
+        return null
+    }
+
+    fn expect_eol() !Error {
+        this.skip_hspaces()
+        if this.done || this.consume_eol() : return
+        if this.peek() == '#' {
+            this.skip_to_eol()
+            return
+        }
+        this.fail("Unexpected trailing characters after quoted value") !>
+    }
+
+    /// Reads and returns the next `.env` entry, or `null` at the end of input.
+    + fn next() ?DotenvEntry !Error {
+        while this.pos < this.data.length {
+            this.skip_hspaces()
+            if this.pos >= this.data.length : return null
+            if this.consume_eol() : continue
+            if this.peek() == '#' {
+                this.skip_to_eol()
+                continue
+            }
+
+            let entry_line = this.cur_line
+            if this.options.max_entries > 0 && this.entry_count >= this.options.max_entries {
+                this.fail(".env input exceeds maximum entry count of " + this.options.max_entries, entry_line) !>
+            }
+
+            if this.has_export_prefix() {
+                this.pos += 6
+                this.skip_hspaces()
+            }
+
+            // Read key up to '='
+            let key_start = this.pos
+            let eq_pos: uint = 0
+            let found_eq = false
+            while this.pos < this.data.length {
+                let ch = this.data[this.pos]
+                if ch == '=' {
+                    eq_pos = this.pos
+                    found_eq = true
+                    break
+                }
+                if ch == '\n' || ch == '\r' : break
+                this.pos++
+            }
+
+            if !found_eq {
+                this.fail("Expected '=' in .env entry", entry_line) !>
+            }
+
+            // Trim surrounding horizontal whitespace from key without allocating
+            let ks = key_start
+            let ke = eq_pos
+            while ks < ke && (this.data[ks] == ' ' || this.data[ks] == '\t') : ks++
+            while ke > ks && (this.data[ke - 1] == ' ' || this.data[ke - 1] == '\t') : ke--
+
+            let key_slice = this.data.view(ks, ke - ks)
+            if !is_valid_dotenv_key_bytes(key_slice) {
+                this.fail("Invalid .env key '" + key_slice.to_string() + "'", entry_line) !>
+            }
+
+            // Skip '='
+            this.pos = eq_pos + 1
+            let had_space = this.skip_hspaces()
+            let val_slice = this.read_value(had_space, entry_line) !>
+
+            this.entry_count++
+            let known = this.known
+            if isset(known) {
+                known.set(key_slice.to_string(), val_slice.to_string())
+            }
+            return DotenvEntry {
+                key: key_slice
+                value: val_slice
+                line: entry_line
+            }
+        }
+        return null
+    }
+
+    fn read_value(had_space: bool, entry_line: uint) local &[u8] !Error {
+        if this.done || this.consume_eol() : return this.data.view(this.pos, 0)
+
+        let ch = this.peek()
+        if ch == '\'' : return this.read_literal_quoted('\'', "Unclosed single-quoted value") !>
+        if ch == '`' : return this.read_literal_quoted('`', "Unclosed backtick-quoted value") !>
+        if ch == '"' : return this.read_double_quoted() !>
+        return this.read_unquoted(had_space, entry_line) !>
+    }
+
+    fn read_literal_quoted(quote: u8, unclosed_msg: String) local &[u8] !Error {
+        let start_line = this.cur_line
+        this.pos++ // skip opening quote
+        let val_start = this.pos
+
+        // Fast zero-copy scan when there is no CR normalization needed
+        let scan = this.pos
+        let lines_added: uint = 0
+        let needs_scratch = false
+        let closed = false
+        while scan < this.data.length {
+            let ch = this.data[scan]
+            if ch == quote {
+                closed = true
+                break
+            }
+            if ch == '\r' {
+                needs_scratch = true
+                break
+            }
+            if ch == '\n' : lines_added++
+            scan++
+        }
+
+        if closed && !needs_scratch {
+            let val_len = scan - val_start
+            this.check_value_len(val_len, start_line) !>
+            this.pos = scan + 1
+            this.cur_line += lines_added
+            this.expect_eol() !>
+            return this.data.view(val_start, val_len)
+        }
+
+        if !needs_scratch {
+            this.pos = scan
+            this.cur_line += lines_added
+            this.fail(unclosed_msg, start_line) !>
+        }
+
+        // Slow path: normalize CRLF / bare CR into reusable scratch buffer
+        this.scratch.clear()
+        closed = false
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == quote {
+                this.pos++
+                closed = true
+                break
+            }
+            if ch == '\r' {
+                this.pos++
+                if this.pos < this.data.length && this.data[this.pos] == '\n' {
+                    this.pos++
+                }
+                this.cur_line++
+                this.write_byte_checked(this.scratch, '\n', start_line) !>
+                continue
+            }
+            this.write_byte_checked(this.scratch, this.next_byte(), start_line) !>
+        }
+
+        if !closed {
+            this.fail(unclosed_msg, start_line) !>
+        }
+        this.expect_eol() !>
+        return this.scratch.view(0, this.scratch.length)
+    }
+
+    fn read_double_quoted() local &[u8] !Error {
+        let start_line = this.cur_line
+        this.pos++ // skip opening `"`
+        let val_start = this.pos
+
+        // Fast zero-copy scan when no escapes, CR, or `${` occur
+        let scan = this.pos
+        let lines_added: uint = 0
+        let needs_scratch = false
+        let closed = false
+        while scan < this.data.length {
+            let ch = this.data[scan]
+            if ch == '"' {
+                closed = true
+                break
+            }
+            if ch == '\\' || ch == '\r' {
+                needs_scratch = true
+                break
+            }
+            if ch == '$' && (scan + 1 < this.data.length) && this.data[scan + 1] == '{' {
+                needs_scratch = true
+                break
+            }
+            if ch == '\n' : lines_added++
+            scan++
+        }
+
+        if closed && !needs_scratch {
+            let val_len = scan - val_start
+            this.check_value_len(val_len, start_line) !>
+            this.pos = scan + 1
+            this.cur_line += lines_added
+            this.expect_eol() !>
+            return this.data.view(val_start, val_len)
+        }
+
+        if !needs_scratch {
+            this.pos = scan
+            this.cur_line += lines_added
+            this.fail("Unclosed double-quoted value", start_line) !>
+        }
+
+        this.scratch.clear()
+        closed = false
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == '"' {
+                this.pos++
+                closed = true
+                break
+            }
+            if ch == '\\' {
+                this.pos++
+                if this.pos >= this.data.length : break
+                let esc = this.next_byte()
+                this.write_double_escape(this.scratch, esc, false, start_line) !>
+                continue
+            }
+            if ch == '$' && this.peek_at(1) == '{' {
+                this.read_interpolation(this.scratch, true, true, 0, start_line) !>
+                continue
+            }
+            if ch == '\r' {
+                this.pos++
+                if this.pos < this.data.length && this.data[this.pos] == '\n' {
+                    this.pos++
+                }
+                this.cur_line++
+                this.write_byte_checked(this.scratch, '\n', start_line) !>
+                continue
+            }
+            this.write_byte_checked(this.scratch, this.next_byte(), start_line) !>
+        }
+
+        if !closed {
+            this.fail("Unclosed double-quoted value", start_line) !>
+        }
+        this.expect_eol() !>
+        return this.scratch.view(0, this.scratch.length)
+    }
+
+    fn read_unquoted(had_space: bool, start_line: uint) local &[u8] !Error {
+        let val_start = this.pos
+
+        // Fast zero-copy scan when no `\$` or `${` occur
+        let scan = this.pos
+        let trimmed_end = val_start
+        let prev_space = had_space
+        let needs_scratch = false
+        let hit_comment = false
+        while scan < this.data.length {
+            let ch = this.data[scan]
+            if ch == '\n' || ch == '\r' : break
+            if ch == '#' && prev_space {
+                hit_comment = true
+                break
+            }
+            if ch == '\\' && (scan + 1 < this.data.length) && this.data[scan + 1] == '$' {
+                needs_scratch = true
+                break
+            }
+            if ch == '$' && (scan + 1 < this.data.length) && this.data[scan + 1] == '{' {
+                needs_scratch = true
+                break
+            }
+            scan++
+            if ch == ' ' || ch == '\t' {
+                prev_space = true
+            } else {
+                prev_space = false
+                trimmed_end = scan
+            }
+        }
+
+        if !needs_scratch {
+            let val_len = trimmed_end - val_start
+            this.check_value_len(val_len, start_line) !>
+            this.pos = scan
+            if hit_comment {
+                this.skip_to_eol()
+            } else {
+                this.consume_eol()
+            }
+            return this.data.view(val_start, val_len)
+        }
+
+        this.scratch.clear()
+        let trimmed_len: uint = 0
+        prev_space = had_space
+
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if this.consume_eol() : break
+            if ch == '#' && prev_space {
+                this.skip_to_eol()
+                break
+            }
+            if ch == '\\' && this.peek_at(1) == '$' {
+                this.pos += 2
+                this.write_byte_checked(this.scratch, '$', start_line) !>
+                trimmed_len = this.scratch.length
+                prev_space = false
+                continue
+            }
+            if ch == '$' && this.peek_at(1) == '{' {
+                let before = this.scratch.length
+                this.read_interpolation(this.scratch, false, true, 0, start_line) !>
+                if this.scratch.length > before {
+                    trimmed_len = this.scratch.length
+                    prev_space = false
+                }
+                continue
+            }
+            this.pos++
+            this.write_byte_checked(this.scratch, ch, start_line) !>
+            if ch == ' ' || ch == '\t' {
+                prev_space = true
+            } else {
+                prev_space = false
+                trimmed_len = this.scratch.length
+            }
+        }
+
+        return this.scratch.view(0, trimmed_len)
+    }
+
+    fn write_double_escape(out: ByteBuffer, esc: u8, allow_brace: bool, start_line: uint) !Error {
+        if esc == 'n' : this.write_byte_checked(out, '\n', start_line) !>
+        else if esc == 'r' : this.write_byte_checked(out, '\r', start_line) !>
+        else if esc == 't' : this.write_byte_checked(out, '\t', start_line) !>
+        else if esc == '"' : this.write_byte_checked(out, '"', start_line) !>
+        else if esc == '\\' : this.write_byte_checked(out, '\\', start_line) !>
+        else if esc == '$' : this.write_byte_checked(out, '$', start_line) !>
+        else if allow_brace && esc == '}' : this.write_byte_checked(out, '}', start_line) !>
+        else {
+            this.write_byte_checked(out, '\\', start_line) !>
+            this.write_byte_checked(out, esc, start_line) !>
+        }
+    }
+
+    fn read_interpolation(out: ByteBuffer, in_quotes: bool, evaluate: bool, depth: uint, entry_line: uint) !Error {
+        let start_line = this.cur_line
+        if depth >= this.max_interp_depth {
+            this.fail("Maximum .env interpolation depth of " + this.max_interp_depth + " exceeded", start_line) !>
+        }
+
+        this.pos += 2 // skip `${`
+
+        let name_buf = ByteBuffer.new(16)
+        let mod = InterpMod.none
+        let closed = false
+
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == '}' {
+                this.pos++
+                closed = true
+                break
+            }
+            if ch == ':' {
+                let nxt = this.peek_at(1)
+                if nxt == '-' {
+                    this.pos += 2
+                    mod = InterpMod.default_empty
+                    break
+                }
+                if nxt == '+' {
+                    this.pos += 2
+                    mod = InterpMod.alt_nonempty
+                    break
+                }
+                if nxt == '?' {
+                    this.pos += 2
+                    mod = InterpMod.err_empty
+                    break
+                }
+            }
+            if ch == '-' {
+                this.pos++
+                mod = InterpMod.default_unset
+                break
+            }
+            if ch == '+' {
+                this.pos++
+                mod = InterpMod.alt_set
+                break
+            }
+            if ch == '?' {
+                this.pos++
+                mod = InterpMod.err_unset
+                break
+            }
+            if !in_quotes && (ch == '\n' || ch == '\r') : break
+            name_buf.write_byte(this.next_byte())
+        }
+
+        let name = name_buf.into_string().trim()
+        let resolved: ?String = null
+        let need_word = false
+        if evaluate && !name.is_empty() {
+            resolved = this.lookup_var(name)
+            match mod {
+                InterpMod.none => need_word = false
+                InterpMod.default_empty => need_word = !isset(resolved) || resolved.is_empty()
+                InterpMod.default_unset => need_word = !isset(resolved)
+                InterpMod.alt_nonempty => need_word = isset(resolved) && !resolved.is_empty()
+                InterpMod.alt_set => need_word = isset(resolved)
+                InterpMod.err_empty => need_word = !isset(resolved) || resolved.is_empty()
+                InterpMod.err_unset => need_word = !isset(resolved)
+            }
+        }
+
+        let word_val = ""
+        if mod != InterpMod.none {
+            let word_buf = ByteBuffer.new(16)
+            while this.pos < this.data.length {
+                let ch = this.data[this.pos]
+                if ch == '}' {
+                    this.pos++
+                    closed = true
+                    break
+                }
+                if ch == '\\' {
+                    if in_quotes {
+                        this.pos++
+                        if this.pos >= this.data.length : break
+                        let esc = this.next_byte()
+                        if need_word {
+                            this.write_double_escape(word_buf, esc, true, entry_line) !>
+                        }
+                        continue
+                    } else {
+                        let nxt = this.peek_at(1)
+                        if nxt == '}' || nxt == '$' {
+                            this.pos += 2
+                            if need_word {
+                                this.write_byte_checked(word_buf, nxt, entry_line) !>
+                            }
+                            continue
+                        }
+                    }
+                }
+                if ch == '$' && this.peek_at(1) == '{' {
+                    this.read_interpolation(word_buf, in_quotes, need_word, depth + 1, entry_line) !>
+                    continue
+                }
+                if in_quotes && ch == '\r' {
+                    this.pos++
+                    if this.pos < this.data.length && this.data[this.pos] == '\n' {
+                        this.pos++
+                    }
+                    this.cur_line++
+                    if need_word {
+                        this.write_byte_checked(word_buf, '\n', entry_line) !>
+                    }
+                    continue
+                }
+                if !in_quotes && (ch == '\n' || ch == '\r') : break
+                let b = this.next_byte()
+                if need_word {
+                    this.write_byte_checked(word_buf, b, entry_line) !>
+                }
+            }
+            if need_word {
+                word_val = word_buf.into_string()
+            }
+        }
+
+        if !closed {
+            this.fail("Unclosed variable interpolation '${...}'", start_line) !>
+        }
+
+        if name.is_empty() {
+            this.fail("Empty variable name in interpolation '${}'", start_line) !>
+        }
+
+        if !evaluate : return
+
+        match mod {
+            InterpMod.none => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved, entry_line) !>
+                }
+            }
+            InterpMod.default_empty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, resolved, entry_line) !>
+                } else {
+                    this.write_str_checked(out, word_val, entry_line) !>
+                }
+            }
+            InterpMod.default_unset => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved, entry_line) !>
+                } else {
+                    this.write_str_checked(out, word_val, entry_line) !>
+                }
+            }
+            InterpMod.alt_nonempty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, word_val, entry_line) !>
+                }
+            }
+            InterpMod.alt_set => {
+                if isset(resolved) {
+                    this.write_str_checked(out, word_val, entry_line) !>
+                }
+            }
+            InterpMod.err_empty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, resolved, entry_line) !>
+                } else {
+                    let msg = word_val.is_empty() ? "Variable '" + name + "' is unset or empty" : word_val
+                    this.fail(msg, start_line) !>
+                }
+            }
+            InterpMod.err_unset => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved, entry_line) !>
+                } else {
+                    let msg = word_val.is_empty() ? "Variable '" + name + "' is unset" : word_val
+                    this.fail(msg, start_line) !>
+                }
+            }
+        }
     }
 }
 
@@ -77,81 +781,60 @@ class DotenvReader {
 ///
 /// Supports `#` comments, blank lines, optional `export KEY=VALUE` prefixes, unquoted values
 /// (with trailing whitespace and inline `#` comments after whitespace stripped), single-quoted
-/// literal strings (`'...'`), double-quoted strings (`"..."`) with escape sequences
-/// (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`), multiline quoted strings, and `${VAR}` /
-/// `${VAR:-default}` / `${VAR-default}` variable interpolation against earlier entries in the
-/// same input and the current process environment.
+/// literal strings (`'...'`), backtick-quoted literal strings (`` `...` ``), double-quoted
+/// strings (`"..."`) with escape sequences (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`), multiline
+/// quoted strings, and `${VAR}` / `${VAR:-default}` / `${VAR-default}` / `${VAR:+alt}` /
+/// `${VAR+alt}` / `${VAR:?error}` / `${VAR?error}` variable interpolation against earlier
+/// entries in the same input and the current process environment.
 + fn parse_dotenv(text: String) Map[String] !Error {
-    return parse_dotenv_with_source(text, ".env") !>
+    return parse_dotenv_bytes(text, DotenvOptions{}, ".env") !>
 }
 
-fn parse_dotenv_with_source(text: String, source: String) Map[String] !Error {
-    let input = text.starts_with("\xef\xbb\xbf") ? text.range(3, text.bytes - 3) : text
-    let r = DotenvReader { text: input, source: source }
-    let result = Map[String]{}
+/// Parses `.env` formatted bytes (`local &[u8]`, `String`, or `ByteBuffer`) into a map of
+/// key-value strings, enforcing limits from `options`.
++ fn parse_dotenv_bytes(input: local &[u8], options: DotenvOptions (DotenvOptions{}), source: String (".env")) Map[String] !Error {
+    return parse_dotenv_core(input, null, options, source) !>
+}
 
-    while !r.done() {
-        r.skip_hspaces()
-        if r.consume_eol() : continue
-        if r.done() : break
-
-        if r.peek() == '#' {
-            r.skip_to_eol()
-            continue
-        }
-
-        let entry_line = r.line
-
-        // Optional `export` keyword followed by horizontal whitespace
-        if has_export_prefix(r) {
-            r.pos += 6
-            r.skip_hspaces()
-        }
-
-        // Read key up to `=`
-        let key_start = r.pos
-        let eq_pos: uint = 0
-        let found_eq = false
-        while !r.done() {
-            let ch = r.peek()
-            if ch == '=' {
-                eq_pos = r.pos
-                found_eq = true
-                break
-            }
-            if ch == '\n' || ch == '\r' : break
-            r.pos++
-        }
-
-        if !found_eq {
-            r.fail("Expected '=' in .env entry", entry_line) !>
-        }
-
-        let raw_key = r.text.range(key_start, eq_pos - key_start).trim()
-        if !is_valid_dotenv_key(raw_key) {
-            r.fail("Invalid .env key '" + raw_key + "'", entry_line) !>
-        }
-
-        // Skip `=`
-        r.pos = eq_pos + 1
-        let had_space = r.skip_hspaces()
-
-        let val = read_dotenv_value(r, result, had_space) !>
-        result.set(raw_key, val)
+/// Parses `.env` input with explicit `base_env` fallback and hermetic `use_process_env` control.
+///
+/// Earlier entries in `text` take precedence over `base_env`, which takes precedence over the
+/// process environment (when `use_process_env` is `true`). `base_env` is never mutated and its
+/// keys are not included in the returned map unless redefined in `text`.
++ fn parse_dotenv_with(text: String | local &[u8], base_env: ?Map[String] (null), use_process_env: bool (true), options: ?DotenvOptions (null), source: String (".env")) Map[String] !Error {
+    let opts = options ?? DotenvOptions{}
+    opts.use_process_env = use_process_env
+    match text {
+        String as s => return parse_dotenv_core(s, base_env, opts, source) !>
+        DotenvBytes as b => return parse_dotenv_core(b, base_env, opts, source) !>
     }
+}
 
+fn parse_dotenv_core(input: local &[u8], base_env: ?Map[String], options: DotenvOptions, source: String) Map[String] !Error {
+    let scanner = DotenvScanner.new(input, options, base_env, source) !>
+    let result = Map[String]{}
+    while true {
+        let entry = scanner.next() !>
+        if !isset(entry) : break
+        result.set(entry.key_string(), entry.value_string())
+    }
     return result
 }
 
 /// Reads a `.env` file, parses it, and sets variables in the process environment.
 ///
 /// Existing process environment variables are preserved unless `override_existing` is `true`.
+/// Enforces `DEFAULT_MAX_FILE_BYTES` and default `DotenvOptions` limits.
 /// Returns the map of all key-value pairs parsed from the file.
 + fn load_dotenv(path: String (".env"), override_existing: bool (false)) Map[String] !Error {
-    let text = fs.read(path) ! {
-        throw .io("Cannot read .env file '" + path + "'", "", path)
-    }
-    let values = parse_dotenv_with_source(text, path) !>
+    return load_dotenv_with(path, override_existing, DotenvOptions{}) !>
+}
+
+/// Reads a `.env` file with custom `DotenvOptions`, parses it, and sets variables in the
+/// process environment.
++ fn load_dotenv_with(path: String (".env"), override_existing: bool (false), options: DotenvOptions (DotenvOptions{})) Map[String] !Error {
+    let text = read_bounded_file(path, options.max_bytes, ".env file") !>
+    let values = parse_dotenv_bytes(text, options, path) !>
     each values as val, key {
         if !override_existing {
             let existing = core.getenv(key) !? null
@@ -172,17 +855,143 @@ fn parse_dotenv_with_source(text: String, source: String) Map[String] !Error {
     return load_dotenv(path, override_existing) !>
 }
 
-fn has_export_prefix(r: DotenvReader) bool {
-    if r.pos + 7 > r.text.bytes : return false
-    if r.text.range(r.pos, 6) != "export" : return false
-    let after = r.peek_at(6)
-    return after == ' ' || after == '\t'
+/// Loads a `.env` file into the process environment if it exists, enforcing `options`.
+///
+/// Returns an empty map instead of throwing when `path` does not exist.
++ fn load_dotenv_if_exists_with(path: String (".env"), override_existing: bool (false), options: DotenvOptions (DotenvOptions{})) Map[String] !Error {
+    if !fs.exists(path) : return Map[String]{}
+    return load_dotenv_with(path, override_existing, options) !>
 }
 
-fn is_valid_dotenv_key(key: String) bool {
-    if key.is_empty() : return false
+/// Serializes `values` into `.env` format with proper quoting and escaping for round-trip parsing.
+///
+/// Keys are sorted in ascending byte order by default (`sort_keys: true`) for deterministic output.
++ fn format_dotenv(values: Map[String], sort_keys: bool (true)) String {
+    let out = ByteBuffer.new(256)
+    write_dotenv_map(values, out, sort_keys)
+    return out.into_string()
+}
+
+/// Serializes `values` in `.env` format directly to an `io.Writer` and returns the bytes written.
+///
+/// A `ByteBuffer` is written directly without an intermediate copy; any other writer receives
+/// all bytes via `io.write_all`.
++ fn format_dotenv_into(values: Map[String], out: io.Writer, sort_keys: bool (true)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            write_dotenv_map(values, buf, sort_keys)
+            return buf.length - before
+        }
+        default => {
+            let buf = ByteBuffer.new(256)
+            write_dotenv_map(values, buf, sort_keys)
+            io.write_all(out, buf.view(0, buf.length)) !>
+            return buf.length
+        }
+    }
+}
+
+/// Serializes `values` in `.env` format into a caller-provided mutable byte slice `out` and
+/// returns the number of bytes written.
+///
+/// Throws `.write` if `out` is too small to hold the formatted output.
++ fn format_dotenv_in(values: Map[String], out: local mut &[u8], sort_keys: bool (true)) uint !io.IoError {
+    let buf = dotenv_format_scratch_busy ? ByteBuffer.new(256) : dotenv_format_scratch
+    let reused = !dotenv_format_scratch_busy
+    if reused {
+        dotenv_format_scratch_busy = true
+        buf.clear()
+    }
+    defer {
+        if reused {
+            if buf.size > 262_144 : buf.shrink_capacity(1024)
+            dotenv_format_scratch_busy = false
+        }
+    }
+    write_dotenv_map(values, buf, sort_keys)
+    return copy_buf_into_slice(buf, out) !>
+}
+
+fn write_dotenv_map(values: Map[String], out: ByteBuffer, sort_keys: bool) {
+    if sort_keys {
+        let keys = Array[String].new(values.length)
+        each values as _, k {
+            keys.append(k)
+        }
+        keys.sort()
+        each keys as k {
+            let v = values.get(k) !? ""
+            write_dotenv_entry(out, k, v)
+        }
+        return
+    }
+    each values as v, k {
+        write_dotenv_entry(out, k, v)
+    }
+}
+
+fn write_dotenv_entry(out: ByteBuffer, key: String, val: String) {
+    out.write(key)
+    out.write_byte('=')
+    if dotenv_needs_quotes(val) {
+        out.write_byte('"')
+        let i: uint = 0
+        while i < val.bytes {
+            let ch = val[i]
+            if ch == '\\' : out.write("\\\\")
+            else if ch == '"' : out.write("\\\"")
+            else if ch == '\n' : out.write("\\n")
+            else if ch == '\r' : out.write("\\r")
+            else if ch == '\t' : out.write("\\t")
+            else if ch == '$' : out.write("\\$")
+            else : out.write_byte(ch)
+            i++
+        }
+        out.write_byte('"')
+    } else {
+        out.write(val)
+    }
+    out.write_byte('\n')
+}
+
+fn dotenv_needs_quotes(val: String) bool {
+    if val.is_empty() : return false
+    let first = val[0]
+    let last = val[val.bytes - 1]
+    if first == ' ' || first == '\t' || last == ' ' || last == '\t' : return true
+    if first == '"' || first == '\'' || first == '`' || first == '#' : return true
     let i: uint = 0
-    while i < key.bytes {
+    while i < val.bytes {
+        let ch = val[i]
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch == '"' || ch == '\'' || ch == '`'
+            || ch == '#' || ch == '$' || ch == '\\' || ch < 0x20 || ch == 0x7f {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+fn has_utf8_bom_bytes(data: local &[u8]) bool {
+    return data.length >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+}
+
+fn bytes_contain_interp(data: local &[u8]) bool {
+    if data.length < 2 : return false
+    let i: uint = 0
+    let limit = data.length - 1
+    while i < limit {
+        if data[i] == '$' && data[i + 1] == '{' : return true
+        i++
+    }
+    return false
+}
+
+fn is_valid_dotenv_key_bytes(key: local &[u8]) bool {
+    if key.length == 0 : return false
+    let i: uint = 0
+    while i < key.length {
         let ch = key[i]
         let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
             || (i > 0 && ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
@@ -190,231 +999,4 @@ fn is_valid_dotenv_key(key: String) bool {
         i++
     }
     return true
-}
-
-fn read_dotenv_value(r: DotenvReader, known: Map[String], had_space: bool) String !Error {
-    if r.done() || r.consume_eol() : return ""
-
-    let ch = r.peek()
-    if ch == '\'' : return read_single_quoted(r) !>
-    if ch == '"' : return read_double_quoted(r, known) !>
-    return read_unquoted(r, known, had_space) !>
-}
-
-fn read_single_quoted(r: DotenvReader) String !Error {
-    let start_line = r.line
-    r.pos++ // skip opening `'`
-    let out = ByteBuffer.new(32)
-    let closed = false
-
-    while !r.done() {
-        let ch = r.peek()
-        if ch == '\'' {
-            r.pos++
-            closed = true
-            break
-        }
-        if ch == '\r' && r.peek_at(1) == '\n' {
-            r.pos += 2
-            r.line++
-            out.write_byte('\n')
-            continue
-        }
-        out.write_byte(r.next())
-    }
-
-    if !closed {
-        r.fail("Unclosed single-quoted value", start_line) !>
-    }
-    expect_dotenv_eol(r) !>
-    return out.to_string()
-}
-
-fn read_double_quoted(r: DotenvReader, known: Map[String]) String !Error {
-    let start_line = r.line
-    r.pos++ // skip opening `"`
-    let out = ByteBuffer.new(32)
-    let closed = false
-
-    while !r.done() {
-        let ch = r.peek()
-        if ch == '"' {
-            r.pos++
-            closed = true
-            break
-        }
-        if ch == '\\' {
-            r.pos++
-            if r.done() : break
-            let esc = r.next()
-            if esc == 'n' : out.write_byte('\n')
-            else if esc == 'r' : out.write_byte('\r')
-            else if esc == 't' : out.write_byte('\t')
-            else if esc == '"' : out.write_byte('"')
-            else if esc == '\\' : out.write_byte('\\')
-            else if esc == '$' : out.write_byte('$')
-            else {
-                out.write_byte('\\')
-                out.write_byte(esc)
-            }
-            continue
-        }
-        if ch == '$' && r.peek_at(1) == '{' {
-            read_interpolation(r, known, out, true) !>
-            continue
-        }
-        if ch == '\r' && r.peek_at(1) == '\n' {
-            r.pos += 2
-            r.line++
-            out.write_byte('\n')
-            continue
-        }
-        out.write_byte(r.next())
-    }
-
-    if !closed {
-        r.fail("Unclosed double-quoted value", start_line) !>
-    }
-    expect_dotenv_eol(r) !>
-    return out.to_string()
-}
-
-fn read_unquoted(r: DotenvReader, known: Map[String], had_space: bool) String !Error {
-    let out = ByteBuffer.new(32)
-    let trimmed_len: uint = 0
-    let prev_space = had_space
-
-    while !r.done() {
-        let ch = r.peek()
-        if r.consume_eol() : break
-        if ch == '#' && prev_space {
-            r.skip_to_eol()
-            break
-        }
-        if ch == '\\' && r.peek_at(1) == '$' {
-            r.pos += 2
-            out.write_byte('$')
-            trimmed_len = out.length
-            prev_space = false
-            continue
-        }
-        if ch == '$' && r.peek_at(1) == '{' {
-            read_interpolation(r, known, out, false) !>
-            trimmed_len = out.length
-            prev_space = false
-            continue
-        }
-        r.pos++
-        out.write_byte(ch)
-        if ch == ' ' || ch == '\t' {
-            prev_space = true
-        } else {
-            prev_space = false
-            trimmed_len = out.length
-        }
-    }
-
-    let full = out.to_string()
-    if trimmed_len < full.bytes : return full.range(0, trimmed_len)
-    return full
-}
-
-fn read_interpolation(r: DotenvReader, known: Map[String], out: ByteBuffer, in_quotes: bool) !Error {
-    let start_line = r.line
-    r.pos += 2 // skip `${`
-
-    let name_buf = ByteBuffer.new(16)
-    let has_default = false
-    let empty_uses_default = false
-    let closed = false
-
-    while !r.done() {
-        let ch = r.peek()
-        if ch == '}' {
-            r.pos++
-            closed = true
-            break
-        }
-        if ch == ':' && r.peek_at(1) == '-' {
-            r.pos += 2
-            has_default = true
-            empty_uses_default = true
-            break
-        }
-        if ch == '-' {
-            r.pos++
-            has_default = true
-            empty_uses_default = false
-            break
-        }
-        if !in_quotes && (ch == '\n' || ch == '\r') : break
-        name_buf.write_byte(r.next())
-    }
-
-    let default_val = ""
-    if has_default {
-        let def_buf = ByteBuffer.new(16)
-        while !r.done() {
-            let ch = r.peek()
-            if ch == '}' {
-                r.pos++
-                closed = true
-                break
-            }
-            if ch == '\\' && r.peek_at(1) == '}' {
-                r.pos += 2
-                def_buf.write_byte('}')
-                continue
-            }
-            if ch == '\\' && r.peek_at(1) == '$' {
-                r.pos += 2
-                def_buf.write_byte('$')
-                continue
-            }
-            if ch == '$' && r.peek_at(1) == '{' {
-                read_interpolation(r, known, def_buf, in_quotes) !>
-                continue
-            }
-            if !in_quotes && (ch == '\n' || ch == '\r') : break
-            def_buf.write_byte(r.next())
-        }
-        default_val = def_buf.to_string()
-    }
-
-    if !closed {
-        r.fail("Unclosed variable interpolation '${...}'", start_line) !>
-    }
-
-    let name = name_buf.to_string().trim()
-    if name.is_empty() {
-        r.fail("Empty variable name in interpolation '${}'", start_line) !>
-    }
-
-    let resolved = lookup_dotenv_var(known, name)
-    if isset(resolved) {
-        if has_default && empty_uses_default && resolved.is_empty() {
-            out.write(default_val)
-        } else {
-            out.write(resolved)
-        }
-    } else if has_default {
-        out.write(default_val)
-    }
-}
-
-fn lookup_dotenv_var(known: Map[String], name: String) ?String {
-    let val = known.get(name) ! {
-        return core.getenv(name) !? null
-    }
-    return val
-}
-
-fn expect_dotenv_eol(r: DotenvReader) !Error {
-    r.skip_hspaces()
-    if r.done() || r.consume_eol() : return
-    if r.peek() == '#' {
-        r.skip_to_eol()
-        return
-    }
-    r.fail("Unexpected trailing characters after quoted value") !>
 }

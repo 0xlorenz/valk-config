@@ -1,6 +1,7 @@
 use config
 use valk.core
 use valk.fs
+use valk.io
 
 test "dotenv: basic entries, comments, blank lines, CRLF, and BOM" {
     let text = "\xef\xbb\xbf# leading comment\r\n\r\n   # indented comment\nHOST=localhost\r\nPORT = 8080\nEMPTY=\nEMPTY_SPACE=   # comment only\n"
@@ -243,4 +244,294 @@ test "dotenv: load_dotenv and load_dotenv_if_exists" {
     fs.delete_file(path) _
     core.unsetenv("VALK_CFG_EXISTING") _
     core.unsetenv("VALK_CFG_NEW") _
+}
+
+class DotenvCountingWriter is io.Writer {
+    buf: ByteBuffer (.new(64))
+    writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        return this.buf.write(data)
+    }
+}
+
+test "dotenv: export key with spaces, escapes in defaults, trailing space after empty interp, bare CR" {
+    let text = "export = literal-val\r"
+        + "export\t = tab-val\r"
+        + "EMPTY=\r"
+        + "TRAILING=hello ${EMPTY}   \r"
+        + "TRAILING_COMMENT=hello ${EMPTY}   # inline\r"
+        + "DEF_ESC=\"${UNSET_X:-line1\\nline2\\t\\\"q\\\"\\\\end}\"\r"
+        + "SINGLE_CR='a\rb'\r"
+        + "DOUBLE_CR=\"c\rd\"\r"
+
+    let m = config.parse_dotenv_with(text, null, false) ! { println(E.message) assert(false) return }
+    assert((m.get("export") !!) == "tab-val")
+    assert((m.get("TRAILING") !!) == "hello")
+    assert((m.get("TRAILING_COMMENT") !!) == "hello")
+    assert((m.get("DEF_ESC") !!) == "line1\nline2\t\"q\"\\end")
+    assert((m.get("SINGLE_CR") !!) == "a\nb")
+    assert((m.get("DOUBLE_CR") !!) == "c\nd")
+
+    // Single `export = literal-val` by itself
+    let m2 = config.parse_dotenv("export = literal-val\n") ! { println(E.message) assert(false) return }
+    assert((m2.get("export") !!) == "literal-val")
+}
+
+test "dotenv: backtick-quoted strings and POSIX interpolation modifiers" {
+    let text = "
+        BASE=hello
+        EMPTY=
+        BT=`contains 'single' and \"double\" quotes and ${BASE}`
+        BT_MULTI=`line1
+line2`
+        ALT_NONEMPTY=${BASE:+replacement}
+        ALT_EMPTY_COLON=${EMPTY:+ignored}
+        ALT_EMPTY_PLUS=${EMPTY+used-for-empty}
+        ALT_UNSET=${UNSET_VAR+ignored}
+        ERR_OK=${BASE:?must be set}
+        ERR_EMPTY_PASS=${EMPTY?must be defined}
+        SHORT_CIRCUIT=${BASE:?${UNSET_VAR:?should not fire}}
+    "
+    let m = config.parse_dotenv_with(text, null, false) ! { println(E.message) assert(false) return }
+    assert((m.get("BT") !!) == "contains 'single' and \"double\" quotes and ${BASE}")
+    assert((m.get("BT_MULTI") !!) == "line1\nline2")
+    assert((m.get("ALT_NONEMPTY") !!) == "replacement")
+    assert((m.get("ALT_EMPTY_COLON") !!) == "")
+    assert((m.get("ALT_EMPTY_PLUS") !!) == "used-for-empty")
+    assert((m.get("ALT_UNSET") !!) == "")
+    assert((m.get("ERR_OK") !!) == "hello")
+    assert((m.get("ERR_EMPTY_PASS") !!) == "")
+    assert((m.get("SHORT_CIRCUIT") !!) == "hello")
+
+    // :? fails when unset or empty
+    let err1 = false
+    config.parse_dotenv_with("A=${MISSING:?missing required var}\n", null, false) ! {
+        assert(E is .syntax)
+        assert(E.message == "missing required var")
+        assert(E.line == 1)
+        err1 = true
+    }
+    assert(err1)
+
+    let err2 = false
+    config.parse_dotenv_with("E=\nA=${E:?cannot be empty}\n", null, false) ! {
+        assert(E is .syntax)
+        assert(E.message == "cannot be empty")
+        assert(E.line == 2)
+        err2 = true
+    }
+    assert(err2)
+
+    // ? fails when unset (with default message when omitted)
+    let err3 = false
+    config.parse_dotenv_with("A=${MISSING?}\n", null, false) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("MISSING"))
+        err3 = true
+    }
+    assert(err3)
+
+    // Unclosed backtick & empty ${} & invalid keys
+    let err4 = false
+    config.parse_dotenv("A=`unclosed") ! { assert(E is .syntax) assert(E.line == 1) err4 = true }
+    assert(err4)
+
+    let err5 = false
+    config.parse_dotenv("A=${}") ! { assert(E is .syntax) assert(E.line == 1) err5 = true }
+    assert(err5)
+
+    let err6 = false
+    config.parse_dotenv("1BAD=val") ! { assert(E is .syntax) assert(E.line == 1) err6 = true }
+    assert(err6)
+}
+
+test "dotenv: hermetic parse_dotenv_with and base_env precedence" {
+    core.setenv("VALK_CFG_HERMETIC_SECRET", "from-shell") ! { assert(false) return }
+    let base = Map[String]{ "BASE_HOST" => "base.internal", "SHADOW" => "from-base" }
+    let text = "SHADOW=from-file\nA=${BASE_HOST}\nB=${SHADOW}\nC=${VALK_CFG_HERMETIC_SECRET:-blocked}\n"
+    let m = config.parse_dotenv_with(text, base, false) ! {
+        core.unsetenv("VALK_CFG_HERMETIC_SECRET") _
+        println(E.message)
+        assert(false)
+        return
+    }
+    core.unsetenv("VALK_CFG_HERMETIC_SECRET") _
+
+    assert((m.get("A") !!) == "base.internal")
+    assert((m.get("B") !!) == "from-file")
+    assert((m.get("C") !!) == "blocked")
+    // base_env was not mutated and its keys are not copied into output
+    assert(!m.has("BASE_HOST"))
+    assert((base.get("SHADOW") !!) == "from-base")
+}
+
+test "dotenv: zero-copy DotenvScanner and parse_dotenv_bytes" {
+    let raw = ByteBuffer.new(256)
+    raw.write("\xef\xbb\xbf# comment\nSIMPLE=hello\nSINGLE='keep me'\nDOUBLE=\"plain\"\nESCAPED=\"a\\nb\"\nBT=`raw`\n")
+    let scanner = config.DotenvScanner.new(raw.view(0, raw.length)) ! { println(E.message) assert(false) return }
+
+    let keys = Array[String]{}
+    let vals = Array[String]{}
+    let lines = Array[uint]{}
+    while true {
+        let entry = scanner.next() ! { println(E.message) assert(false) return }
+        if !isset(entry) : break
+        keys.append(entry.key_string())
+        vals.append(entry.value_string())
+        lines.append(entry.line)
+    }
+    assert(scanner.done)
+    assert(scanner.count == 5)
+    assert(keys.length == 5)
+    assert((keys.get(0) !!) == "SIMPLE" && (vals.get(0) !!) == "hello" && (lines.get(0) !!) == 2)
+    assert((keys.get(1) !!) == "SINGLE" && (vals.get(1) !!) == "keep me" && (lines.get(1) !!) == 3)
+    assert((keys.get(2) !!) == "DOUBLE" && (vals.get(2) !!) == "plain" && (lines.get(2) !!) == 4)
+    assert((keys.get(3) !!) == "ESCAPED" && (vals.get(3) !!) == "a\nb" && (lines.get(3) !!) == 5)
+    assert((keys.get(4) !!) == "BT" && (vals.get(4) !!) == "raw" && (lines.get(4) !!) == 6)
+
+    // parse_dotenv_bytes over slice
+    let m = config.parse_dotenv_bytes(raw.view(0, raw.length)) ! { println(E.message) assert(false) return }
+    assert(m.length == 5)
+    assert((m.get("ESCAPED") !!) == "a\nb")
+
+    // parse_dotenv_with over byte slice & DotenvScanner with interpolation + base_env
+    let ib = ByteBuffer.new(64)
+    ib.write("A=hi\nB=${A}-${EXT}\n")
+    let base = Map[String]{ "EXT" => "ok" }
+    let m2 = config.parse_dotenv_with(ib.view(0, ib.length), base, false) ! { println(E.message) assert(false) return }
+    assert((m2.get("B") !!) == "hi-ok")
+
+    let missing_with = config.load_dotenv_if_exists_with("/tmp/valk-cfg-no-such-file-12345.env", false, config.DotenvOptions { max_bytes: 64 }) ! {
+        assert(false)
+        return
+    }
+    assert(missing_with.length == 0)
+}
+
+test "dotenv: DoS limits (max_bytes, max_entries, max_value_bytes, max_interpolation_depth, bounded file)" {
+    // 1. max_bytes
+    let err_bytes = false
+    config.parse_dotenv_bytes("A=1234567890\n", config.DotenvOptions { max_bytes: 5 }) ! {
+        assert(E is .syntax)
+        err_bytes = true
+    }
+    assert(err_bytes)
+
+    // 2. max_entries
+    let err_entries = false
+    config.parse_dotenv_bytes("A=1\nB=2\nC=3\n", config.DotenvOptions { max_entries: 2 }) ! {
+        assert(E is .syntax)
+        assert(E.line == 3)
+        err_entries = true
+    }
+    assert(err_entries)
+
+    // 3. max_interpolation_depth (deeply nested ${A:-${B:-...}})
+    let deep_buf = ByteBuffer.new(256)
+    deep_buf.write("X=")
+    let d: uint = 0
+    while d < 20 {
+        deep_buf.write("${V:-")
+        d++
+    }
+    deep_buf.write("leaf")
+    d = 0
+    while d < 20 {
+        deep_buf.write_byte('}')
+        d++
+    }
+    let err_depth = false
+    config.parse_dotenv_bytes(deep_buf.view(0, deep_buf.length), config.DotenvOptions { max_interpolation_depth: 8, use_process_env: false }) ! {
+        assert(E is .syntax)
+        err_depth = true
+    }
+    assert(err_depth)
+
+    // 4. Billion-laughs exponential expansion capped by max_value_bytes
+    let bomb = "A=0123456789abcdef\n"
+        + "B=${A}${A}${A}${A}\n"
+        + "C=${B}${B}${B}${B}\n"
+        + "D=${C}${C}${C}${C}\n"
+        + "E=${D}${D}${D}${D}\n"
+    let err_bomb = false
+    config.parse_dotenv_bytes(bomb, config.DotenvOptions { max_value_bytes: 512, use_process_env: false }) ! {
+        assert(E is .syntax)
+        err_bomb = true
+    }
+    assert(err_bomb)
+
+    // 5. load_dotenv_with bounded file size
+    let path = fs.create_temp_file("valk-cfg-lim-", ".env") ! { assert(false) return }
+    fs.write(path, "VALK_CFG_LIM=0123456789") ! { fs.delete_file(path) _ assert(false) return }
+    let err_file = false
+    config.load_dotenv_with(path, false, config.DotenvOptions { max_bytes: 10 }) ! {
+        assert(E is .io)
+        err_file = true
+    }
+    assert(err_file)
+
+    // Exact boundary succeeds
+    let exact = config.load_dotenv_with(path, true, config.DotenvOptions { max_bytes: 23 }) ! {
+        fs.delete_file(path) _
+        core.unsetenv("VALK_CFG_LIM") _
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert((exact.get("VALK_CFG_LIM") !!) == "0123456789")
+    fs.delete_file(path) _
+    core.unsetenv("VALK_CFG_LIM") _
+}
+
+test "dotenv: format_dotenv, format_dotenv_into, format_dotenv_in, and round-trip" {
+    let orig = Map[String]{
+        "SIMPLE" => "localhost"
+        "EMPTY" => ""
+        "SPACES" => "  padded value  "
+        "HASH" => "color #ff00ff"
+        "MULTILINE" => "line1\nline2\r\t\"quoted\" \\ end"
+        "DOLLAR" => "${SHOULD_NOT_EXPAND}"
+        "BACKTICK" => "use `ticks` here"
+    }
+
+    let encoded = config.format_dotenv(orig)
+    // Deterministic sorted keys: BACKTICK comes before SIMPLE
+    assert(encoded.starts_with("BACKTICK="))
+
+    // Round-trip via parse_dotenv must reproduce exact original values
+    let roundtrip = config.parse_dotenv_with(encoded, null, false) ! { println(E.message) assert(false) return }
+    assert(roundtrip.length == orig.length)
+    each orig as v, k {
+        assert((roundtrip.get(k) !!) == v)
+    }
+
+    // format_dotenv_into with ByteBuffer
+    let bb = ByteBuffer.new(64)
+    let n1 = config.format_dotenv_into(orig, bb) ! { assert(false) return }
+    assert(n1 == encoded.bytes)
+    assert(bb.to_string() == encoded)
+
+    // format_dotenv_into with custom io.Writer
+    let cw = DotenvCountingWriter{}
+    let n2 = config.format_dotenv_into(orig, cw) ! { assert(false) return }
+    assert(n2 == encoded.bytes)
+    assert(cw.writes == 1)
+    assert(cw.buf.to_string() == encoded)
+
+    // format_dotenv_in with fixed slice
+    let slice = [u8]{ 0 x 512 }
+    let n3 = config.format_dotenv_in(orig, slice) ! { assert(false) return }
+    assert(n3 == encoded.bytes)
+    assert(slice.view(0, n3).to_string() == encoded)
+
+    // format_dotenv_in throws .write when slice is too small
+    let tiny = [u8]{ 0 x 4 }
+    let too_small = false
+    config.format_dotenv_in(orig, tiny) ! {
+        assert(E == .write)
+        too_small = true
+    }
+    assert(too_small)
 }
