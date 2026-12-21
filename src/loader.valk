@@ -304,7 +304,7 @@ struct PathHit {
         let max_depth = clamp_depth(this.options.max_depth)
         let sorted_keys = sorted_string_keys(values)
         each sorted_keys as key {
-            let val = values.get(key) !? ""
+            let val = values.get(key) ! ""
             let entry_source = source + ":" + key
             let env_m = EntryMeta {
                 source: entry_source
@@ -341,7 +341,7 @@ struct PathHit {
         }
         let sorted_keys = sorted_string_keys(values)
         each sorted_keys as key {
-            let val = values.get(key) !? ""
+            let val = values.get(key) ! ""
             let segments = split_key_segments(key, separator)
             if segments.length == 0 : continue
             set_path_value(this.root, segments, json.new_string(val), this.meta, this.norm_meta, m, max_depth)
@@ -410,9 +410,9 @@ struct PathHit {
     /// Returns the source label that last wrote `path`, or `null` when absent.
     + fn source_of(path: String) ?String {
         let m = this.meta.get(path) ! {
-            let canonical = this.norm_meta.get(normalize_key(path)) !? null
+            let canonical = this.norm_meta.get(normalize_key(path)) ! null
             if isset(canonical) {
-                let cm = this.meta.get(canonical) !? null
+                let cm = this.meta.get(canonical) ! null
                 if isset(cm) : return cm.source
             }
             return null
@@ -445,10 +445,10 @@ struct PathHit {
         let hit = this.lookup_path(path)
         if !hit.found : return null
         if hit.value.is_number {
-            return hit.value.int_value() !? null
+            return hit.value.int_value() ! null
         }
         if meta_coerce(hit.meta) && hit.value.is_string {
-            return hit.value.string.trim().to_int() !? null
+            return hit.value.string.trim().to_int() ! null
         }
         return null
     }
@@ -460,7 +460,7 @@ struct PathHit {
         if !hit.found : return null
         if hit.value.is_number : return hit.value.float
         if meta_coerce(hit.meta) && hit.value.is_string {
-            return hit.value.string.trim().to_float() !? null
+            return hit.value.string.trim().to_float() ! null
         }
         return null
     }
@@ -502,7 +502,7 @@ struct PathHit {
         collect_unknown_keys[T](json.new_object(this.root), "", unknowns, 0, max_depth)
         if unknowns.length > 0 {
             unknowns.sort()
-            let bad = unknowns.get(0) !? ""
+            let bad = unknowns.get(0) ! ""
             let src = this.source_of(bad) ?? ""
             throw .type(format_path_source(bad, src) + " is an unknown config key", bad, src)
         }
@@ -552,9 +552,9 @@ struct PathHit {
                 return PathHit { found: false, value: null, meta: null }
             }
             meta_path = meta_path.is_empty() ? matched : meta_path + "." + matched
-            let v = cur.get(matched) !? null
+            let v = cur.get(matched) ! null
             if i == last {
-                let m = this.meta.get(meta_path) !? null
+                let m = this.meta.get(meta_path) ! null
                 return PathHit { found: true, value: v, meta: m }
             }
             if !v.is_object {
@@ -599,7 +599,7 @@ struct PathHit {
                 }
             }
         }
-        let em = this.env_meta.get(env_name) !? EntryMeta {
+        let em = this.env_meta.get(env_name) ! EntryMeta {
             source: "env:" + env_name
             layer: this.next_layer
             coerce: true
@@ -660,7 +660,7 @@ fn merge_object(
     each incoming as val, key {
         let existing_key = find_merge_key(target, incoming, key, target_had_keys)
         let full_path = prefix.is_empty() ? existing_key : prefix + "." + existing_key
-        let cur = target.get(existing_key) !? null
+        let cur = target.get(existing_key) ! null
         if val.is_object {
             if cur.is_object {
                 meta_map.set(full_path, meta)
@@ -702,7 +702,7 @@ fn set_path_value(
     each segments as seg, i {
         let key = find_matching_key(cur, seg) ?? seg
         path = path.is_empty() ? key : path + "." + key
-        let existing = cur.get(key) !? null
+        let existing = cur.get(key) ! null
         if i == last {
             if val.is_object {
                 if existing.is_object {
@@ -754,7 +754,7 @@ fn prune_subtree_meta(
         }
         meta_map.remove(child_path)
         let norm_child = normalize_key(child_path)
-        let mapped = norm_meta.get(norm_child) !? null
+        let mapped = norm_meta.get(norm_child) ! null
         if isset(mapped) && mapped == child_path {
             norm_meta.remove(norm_child)
         }

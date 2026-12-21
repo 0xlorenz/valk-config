@@ -228,8 +228,8 @@ test "dotenv: load_dotenv and load_dotenv_if_exists" {
         return
     }
     assert(loaded.length == 2)
-    assert((core.getenv("VALK_CFG_EXISTING") !? "") == "keep-me")
-    assert((core.getenv("VALK_CFG_NEW") !? "") == "fresh-val")
+    assert((core.getenv("VALK_CFG_EXISTING") ! "") == "keep-me")
+    assert((core.getenv("VALK_CFG_NEW") ! "") == "fresh-val")
 
     // With override_existing: existing env var is replaced
     let _ = config.load_dotenv_if_exists(path, true) ! {
@@ -239,7 +239,7 @@ test "dotenv: load_dotenv and load_dotenv_if_exists" {
         assert(false)
         return
     }
-    assert((core.getenv("VALK_CFG_EXISTING") !? "") == "from-file")
+    assert((core.getenv("VALK_CFG_EXISTING") ! "") == "from-file")
 
     fs.delete_file(path) _
     core.unsetenv("VALK_CFG_EXISTING") _

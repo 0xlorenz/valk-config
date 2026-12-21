@@ -163,8 +163,7 @@ fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, st
         return
     }
     #if T.$is_pointer
-    @unsafe
-    let node = data.@cast(ptr).@cast(uint)
+    let node = { @unsafe : <- data.@cast(ptr).@cast(uint) }
     if stack.contains(node) {
         out.write("\"(recursion)\"")
         return
@@ -250,8 +249,7 @@ fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
     return json.from(data)
     #else
     #if T.$is_pointer
-    @unsafe
-    let node = data.@cast(ptr).@cast(uint)
+    let node = { @unsafe : <- data.@cast(ptr).@cast(uint) }
     if stack.contains(node) : return json.new_string("(recursion)")
     stack.append(node)
     #end
@@ -291,12 +289,11 @@ fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
 extend Array[CONFIG_REDACT_ITEM] {
     - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
-        #if CONFIG_REDACT_ITEM.$is_raw_pointer
-        @unsafe
-        #end
         let result = Array[json.Value]{}
-        each this as item {
-            result.append(redact_value_inner(item, stack, depth + 1))
+        @unsafe {
+            each this as item {
+                result.append(redact_value_inner(item, stack, depth + 1))
+            }
         }
         return json.new_array(result)
     }
@@ -306,17 +303,16 @@ extend Array[CONFIG_REDACT_ITEM] {
             out.write("\"(too deep)\"")
             return
         }
-        #if CONFIG_REDACT_ITEM.$is_raw_pointer
-        @unsafe
-        #end
         out.write_byte('[')
         let next_depth = depth + 1
-        each this as item, i {
-            if i > 0 : out.write_byte(',')
-            #if PRETTY
-            write_json_indent(out, next_depth)
-            #end
-            write_redacted[PRETTY](item, out, next_depth, stack)
+        @unsafe {
+            each this as item, i {
+                if i > 0 : out.write_byte(',')
+                #if PRETTY
+                write_json_indent(out, next_depth)
+                #end
+                write_redacted[PRETTY](item, out, next_depth, stack)
+            }
         }
         #if PRETTY
         if this.length > 0 : write_json_indent(out, depth)

@@ -236,16 +236,16 @@ global dotenv_format_scratch_busy: bool (false)
     fn lookup_var(name: String) ?String {
         let known = this.known
         if isset(known) {
-            let v = known.get(name) !? null
+            let v = known.get(name) ! null
             if isset(v) : return v
         }
         let base_env = this.base_env
         if isset(base_env) {
-            let v = base_env.get(name) !? null
+            let v = base_env.get(name) ! null
             if isset(v) : return v
         }
         if this.options.use_process_env {
-            return core.getenv(name) !? null
+            return core.getenv(name) ! null
         }
         return null
     }
@@ -837,7 +837,7 @@ fn parse_dotenv_core(input: local &[u8], base_env: ?Map[String], options: Dotenv
     let values = parse_dotenv_bytes(text, options, path) !>
     each values as val, key {
         if !override_existing {
-            let existing = core.getenv(key) !? null
+            let existing = core.getenv(key) ! null
             if isset(existing) : continue
         }
         core.setenv(key, val) ! {
@@ -921,7 +921,7 @@ fn write_dotenv_map(values: Map[String], out: ByteBuffer, sort_keys: bool) {
         }
         keys.sort()
         each keys as k {
-            let v = values.get(k) !? ""
+            let v = values.get(k) ! ""
             write_dotenv_entry(out, k, v)
         }
         return

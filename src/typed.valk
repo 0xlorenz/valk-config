@@ -52,7 +52,7 @@ fn parse_bool_string(text: String) ?bool {
 /// and `d` (such as `"30s"`, `"5m"`, `"500ms"`, `"1h30m"`, `"2d3h"`, `"1.5s"`, `"-250ms"`,
 /// or `"0"`). Throws `.syntax` on invalid syntax or overflow.
 + fn parse_duration(text: String) time.Duration !Error {
-    let dur = parse_duration_str(text) ?! {
+    let dur = parse_duration_str(text) ?? {
         throw .syntax("Invalid duration '" + text + "'", "", 0)
     }
     return dur
@@ -258,7 +258,7 @@ fn value_to[T](
     }
     #elif T.$is_type_of(url.Url)
     if !value.is_string : throw_type_error(path, meta_source(meta), "a URL string", value, secret) !>
-    let parsed = parse_url_config(value.string) ?! {
+    let parsed = parse_url_config(value.string) ?? {
         throw_type_error(path, meta_source(meta), "a valid URL", value, secret) !>
         return url.parse("http://localhost")
     }
@@ -323,7 +323,7 @@ fn value_to[T](
     #elif T.$is_bool
     if value.is_bool : return value.bool
     if meta_coerce(meta) && value.is_string {
-        let parsed = parse_bool_string(value.string) ?! {
+        let parsed = parse_bool_string(value.string) ?? {
             throw_type_error(path, meta_source(meta), "a boolean (true/false/1/0/yes/no/on/off)", value, secret) !>
             return false
         }
@@ -421,10 +421,10 @@ fn value_to[T](
     let source_obj = value.object
     let result = T {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("config") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped config property has no default value"
             #end
@@ -450,9 +450,9 @@ fn value_to[T](
             let field_meta_path = meta_path.is_empty() ? name : meta_path + "." + name
             let field_meta: ?EntryMeta = meta
             if isset(matched) {
-                field_val = source_obj.get(matched) !? null
+                field_val = source_obj.get(matched) ! null
                 field_meta_path = meta_path.is_empty() ? matched : meta_path + "." + matched
-                field_meta = loader.meta.get(field_meta_path) !? meta
+                field_meta = loader.meta.get(field_meta_path) ! meta
             }
 
             #if prop.$has_tag("env")
@@ -469,9 +469,9 @@ fn value_to[T](
                 #if prop.$has_tag("required")
                 throw .missing(format_path_source(field_path, "") + " is required", field_path, "")
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-                return prop.$default_value
+                <- prop.$default_value
                 #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
-                return value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth) !>
+                <- value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth) !>
                 #else
                 throw .missing(format_path_source(field_path, "") + " is missing", field_path, "")
                 #end
@@ -491,17 +491,17 @@ fn value_to[T](
                 let src = meta_source(field_meta)
                 throw .missing(format_path_source(field_path, src) + " is required and cannot be empty", field_path, src)
             }
-            return decoded
+            <- decoded
             #else
             if field_val.is_null {
                 #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-                return prop.$default_value
+                <- prop.$default_value
                 #else
                 let src = meta_source(field_meta)
                 throw .missing(format_path_source(field_path, src) + " is missing", field_path, src)
                 #end
             }
-            return value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth) !>
+            <- value_to[prop](loader, field_val, field_path, field_meta_path, field_meta, field_secret, depth + 1, max_depth) !>
             #end
             #end
         }
@@ -635,9 +635,9 @@ fn validate_value_to[T](
         let field_meta_path = meta_path.is_empty() ? name : meta_path + "." + name
         let field_meta: ?EntryMeta = meta
         if isset(matched) {
-            field_val = source_obj.get(matched) !? null
+            field_val = source_obj.get(matched) ! null
             field_meta_path = meta_path.is_empty() ? matched : meta_path + "." + matched
-            field_meta = loader.meta.get(field_meta_path) !? meta
+            field_meta = loader.meta.get(field_meta_path) ! meta
         }
 
         #if prop.$has_tag("env")
@@ -725,8 +725,7 @@ fn config_to_json_value(data: $T, stack: Array[uint], depth: uint, max_depth: ui
     return json.from(data)
     #else
     #if T.$is_pointer
-    @unsafe
-    let node = data.@cast(ptr).@cast(uint)
+    let node = { @unsafe : <- data.@cast(ptr).@cast(uint) }
     if stack.contains(node) : return null
     stack.append(node)
     #end
@@ -760,12 +759,11 @@ extend Array[CONFIG_ITEM] {
     }
 
     - fn to_config_json(stack: Array[uint], depth: uint, max_depth: uint) json.Value {
-        #if CONFIG_ITEM.$is_raw_pointer
-        @unsafe
-        #end
         let result = Array[json.Value]{}
-        each this as item {
-            result.append(config_to_json_value(item, stack, depth + 1, max_depth))
+        @unsafe {
+            each this as item {
+                result.append(config_to_json_value(item, stack, depth + 1, max_depth))
+            }
         }
         return json.new_array(result)
     }
@@ -852,7 +850,7 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             validate_value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
         }
     }
@@ -863,7 +861,7 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             result.set(key, value_to[CONFIG_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
         }
         return result
@@ -893,7 +891,7 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             let _ = key.to_number[CONFIG_KEY]() ! {
                 let src = meta_source(item_meta)
                 errs.append(.type(format_path_source(item_path, src) + " should have an integer key", item_path, src))
@@ -909,7 +907,7 @@ extend HashMap[CONFIG_KEY, CONFIG_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             let number = key.to_number[CONFIG_KEY]() ! {
                 let src = meta_source(item_meta)
                 throw .type(format_path_source(item_path, src) + " should have an integer key", item_path, src)
@@ -951,7 +949,7 @@ extend FlatMap[CONFIG_FLAT_KEY, CONFIG_FLAT_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             validate_value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth, errs)
         }
     }
@@ -962,7 +960,7 @@ extend FlatMap[CONFIG_FLAT_KEY, CONFIG_FLAT_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             result.set(key, value_to[CONFIG_FLAT_VALUE](loader, item, item_path, item_meta_path, item_meta, secret, depth + 1, max_depth) !>)
         }
         return result
@@ -992,7 +990,7 @@ extend FlatMap[CONFIG_FLAT_KEY, CONFIG_FLAT_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             let _ = key.to_number[CONFIG_FLAT_KEY]() ! {
                 let src = meta_source(item_meta)
                 errs.append(.type(format_path_source(item_path, src) + " should have an integer key", item_path, src))
@@ -1008,7 +1006,7 @@ extend FlatMap[CONFIG_FLAT_KEY, CONFIG_FLAT_VALUE] {
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let item_meta_path = meta_path.is_empty() ? key : meta_path + "." + key
-            let item_meta = loader.meta.get(item_meta_path) !? meta
+            let item_meta = loader.meta.get(item_meta_path) ! meta
             let number = key.to_number[CONFIG_FLAT_KEY]() ! {
                 let src = meta_source(item_meta)
                 throw .type(format_path_source(item_path, src) + " should have an integer key", item_path, src)
