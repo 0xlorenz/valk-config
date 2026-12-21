@@ -1,23 +1,23 @@
 {
     "name": "config",
-    "use": "0.10.1",
+    "use": "0.12.0",
     "require": {
         "valk": {
-            "min": "0.10.1"
+            "min": "0.12.0"
         }
     },
     "dependencies": {
         "toml": {
             "src": "github.com/0xlorenz/valk-toml",
             "version": "0.4.x",
-            "current": "0.4.1",
-            "current_hash": "67478825e707f15ad1d9667b6667b50ffc54a9da"
+            "current": "0.4.2",
+            "current_hash": "2c52795a86b71f36c70c027f89d5c08a06d1a1ab"
         },
         "yaml": {
             "src": "github.com/0xlorenz/valk-yaml",
             "version": "0.3.x",
-            "current": "0.3.1",
-            "current_hash": "e6cad0a5256c1605e093b360151654e124f41fd0"
+            "current": "0.3.2",
+            "current_hash": "b7243d9390a3ac4768600e1e7dea3d83f6713f8d"
         }
     }
 }
