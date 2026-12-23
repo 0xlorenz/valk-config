@@ -193,3 +193,7 @@ let cfg = loader.load[AppConfig]() ! {
 See [docs/api.md](docs/api.md) and [docs/api-full.md](docs/api-full.md) for the complete API reference.
 
 `make test` runs the test suite, `make lint` checks the sources with `--deny-warnings`, `make example` runs the example, and `make docs` regenerates the API docs.
+
+## License
+
+[MIT](LICENSE).
