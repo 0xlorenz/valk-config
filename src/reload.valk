@@ -1,0 +1,293 @@
+use valk.fs
+use valk.time
+
+struct FileSnap {
+    path: String
+    resolved: String
+    exists: bool (false)
+    modified_time: uint (0)
+    changed_time: uint (0)
+    size: uint (0)
+    inode: uint (0)
+}
+
+fn take_file_snap(path: String) FileSnap {
+    let resolved = fs.resolve(path)
+    let info = fs.stat(resolved) ! {
+        return FileSnap {
+            path: path
+            resolved: resolved
+            exists: false
+        }
+    }
+    return FileSnap {
+        path: path
+        resolved: resolved
+        exists: true
+        modified_time: info.modified_time
+        changed_time: info.changed_time
+        size: info.size
+        inode: info.inode
+    }
+}
+
+fn mono_deadline_ms(timeout_ms: uint) uint {
+    if timeout_ms == 0 : return 0
+    return time.mono_ms() + timeout_ms
+}
+
+fn file_snap_changed(a: FileSnap, b: FileSnap) bool {
+    if a.exists != b.exists : return true
+    if !a.exists : return false
+    return a.modified_time != b.modified_time
+        || a.changed_time != b.changed_time
+        || a.size != b.size
+        || a.inode != b.inode
+}
+
+/// Live configuration holder with atomic hot-reload and filesystem watching.
+///
+/// Tracks one or more configuration file paths alongside a reload callback. On reload, if
+/// parsing or validation fails, the previous valid configuration stays active and any
+/// registered `on_error` callbacks are invoked instead of corrupting state.
+///
+/// Supports both on-demand polling via `check()` / `reload()` and event-driven watching via
+/// `watch()` / `watch_once()` backed by `valk.fs.Watcher` (watching parent directories so
+/// atomic temp-file-and-rename editor saves are detected reliably).
++ class Reloader[T] {
+    - cur_val: T
+    - ver: uint (1)
+    - snaps: Array[FileSnap]
+    - load_fn: fn()(T !Error)
+    - change_cbs: Array[fn(T, T)()] (.{})
+    - error_cbs: Array[fn(Error)()] (.{})
+    - watcher: ?fs.Watcher (null)
+    - is_closed: bool (false)
+
+    /// Creates a reloader that watches `paths` and builds configuration via `load_fn`.
+    ///
+    /// Runs `load_fn()` immediately to populate the initial `current` configuration.
+    + static fn new(paths: Array[String], load_fn: fn()(T !Error)) Reloader[T] !Error {
+        let initial = load_fn() !>
+        let snaps = Array[FileSnap].new(paths.length)
+        each paths as p {
+            snaps.append(take_file_snap(p))
+        }
+        return Reloader[T] {
+            cur_val: initial
+            snaps: snaps
+            load_fn: load_fn
+        }
+    }
+
+    /// Convenience constructor that reloads `paths` in order into a fresh `Loader` (plus an
+    /// optional `env_prefix` layer) and decodes into `T`.
+    + static fn from_files(
+        paths: Array[String],
+        env_prefix: String (""),
+        strict: bool (false),
+        required: bool (true),
+        options: LoaderOptions (LoaderOptions{})
+    ) Reloader[T] !Error {
+        let copied = Array[String].new(paths.length)
+        each paths as p {
+            copied.append(p)
+        }
+        return Reloader[T].new(copied, fn() T !Error {
+            let loader = Loader.with_options(options)
+            each copied as p {
+                loader.add_file(p, required) !>
+            }
+            if !env_prefix.is_empty() {
+                loader.add_env(env_prefix)
+            }
+            if strict : return loader.load_strict[T]() !>
+            return loader.load[T]() !>
+        }) !>
+    }
+
+    /// Returns the latest valid loaded configuration.
+    + get current: T {
+        return this.cur_val
+    }
+
+    /// Monotonically increasing reload counter (starts at `1` after initial load).
+    + get version: uint {
+        return this.ver
+    }
+
+    /// Whether `close()` has been called on this reloader.
+    + get closed: bool {
+        return this.is_closed
+    }
+
+    /// Returns the watched file paths in order.
+    + get paths: Array[String] {
+        let out = Array[String].new(this.snaps.length)
+        each this.snaps as s {
+            out.append(s.path)
+        }
+        return out
+    }
+
+    /// Registers a callback invoked with `(previous, current)` after every successful reload.
+    + fn on_change(cb: fn(T, T)()) SELF {
+        this.change_cbs.append(cb)
+        return this
+    }
+
+    /// Registers a callback invoked when a reload triggered by `watch()` fails.
+    + fn on_error(cb: fn(Error)()) SELF {
+        this.error_cbs.append(cb)
+        return this
+    }
+
+    /// Unconditionally reloads configuration via `load_fn`, updates `current` and `version`,
+    /// refreshes file snapshots, and invokes `on_change` callbacks.
+    ///
+    /// If `load_fn` fails, `current` and `version` remain unchanged and the error is rethrown.
+    + fn reload() T !Error {
+        let fresh = this.load_fn() !>
+        let prev = this.cur_val
+        this.cur_val = fresh
+        this.ver++
+        this.refresh_snaps()
+        each this.change_cbs as cb {
+            cb(prev, fresh)
+        }
+        return fresh
+    }
+
+    /// Checks whether any watched file has changed (modified, created, replaced, or deleted)
+    /// since the last load and reloads if so.
+    ///
+    /// Returns `true` if a change was detected and reloaded, or `false` when nothing changed.
+    + fn check() bool !Error {
+        if !this.any_file_changed() : return false
+        let _ = this.reload() !>
+        return true
+    }
+
+    /// Waits up to `timeout_ms` (`0` = forever) for a filesystem change to any watched file,
+    /// debounces rapid saves for `debounce_ms`, and reloads when a change is observed.
+    ///
+    /// Returns `true` if a reload succeeded, or `false` if `timeout_ms` elapsed or the reloader
+    /// was closed before a change arrived.
+    + fn watch_once(timeout_ms: uint (0), debounce_ms: uint (50)) bool !Error {
+        if this.is_closed : return false
+        let w = this.ensure_watcher() !>
+        let deadline = mono_deadline_ms(timeout_ms)
+
+        while !this.is_closed {
+            // Catch changes that happened before watch_once started or between calls
+            if this.any_file_changed() {
+                let _ = this.reload() !>
+                return true
+            }
+
+            let remaining: uint = 0
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : return false
+                remaining = deadline - now
+            }
+
+            let ev = w.next(remaining) ! {
+                if E == .closed || this.is_closed : return false
+                throw .io("File watcher failed", "", "")
+            }
+            if !isset(ev) : return false
+            if !this.event_matches(ev.path) : continue
+
+            // Debounce bursty editor writes / atomic rename sequences
+            if debounce_ms > 0 {
+                let quiet_until = mono_deadline_ms(debounce_ms)
+                while !this.is_closed {
+                    let now = time.mono_ms()
+                    if now >= quiet_until : break
+                    let next_ev = w.next(quiet_until - now) ! break
+                    if !isset(next_ev) : break
+                }
+            }
+            if this.is_closed : return false
+            if !this.any_file_changed() : continue
+
+            let _ = this.reload() !>
+            return true
+        }
+        return false
+    }
+
+    /// Continuously watches files for changes until `close()` is called.
+    ///
+    /// Valid updates invoke `on_change` callbacks; reload errors invoke `on_error` callbacks
+    /// while keeping the previous valid `current` configuration active.
+    + fn watch(debounce_ms: uint (50)) {
+        while !this.is_closed {
+            let _ = this.watch_once(0, debounce_ms) ! {
+                this.refresh_snaps()
+                each this.error_cbs as cb {
+                    cb(E)
+                }
+                continue
+            }
+        }
+    }
+
+    /// Stops watching and releases the underlying OS filesystem watcher.
+    + fn close() {
+        this.is_closed = true
+        let w = this.watcher
+        if isset(w) {
+            this.watcher = null
+            w.close() _
+        }
+    }
+
+    fn refresh_snaps() {
+        each this.snaps as s, i {
+            this.snaps.set(i, take_file_snap(s.path)) _
+        }
+    }
+
+    fn any_file_changed() bool {
+        each this.snaps as s {
+            let cur = take_file_snap(s.path)
+            if file_snap_changed(s, cur) : return true
+        }
+        return false
+    }
+
+    fn event_matches(ev_path: String) bool {
+        let resolved_ev = fs.resolve(ev_path)
+        each this.snaps as s {
+            if resolved_ev == s.resolved : return true
+            if fs.basename(resolved_ev) == fs.basename(s.resolved) && fs.dir_of(resolved_ev) == fs.dir_of(s.resolved) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn ensure_watcher() fs.Watcher !Error {
+        let existing = this.watcher
+        if isset(existing) : return existing
+        let w = fs.Watcher.new() ! {
+            throw .io("Cannot initialize file watcher", "", "")
+        }
+        let watched_dirs = HashSet[String]{}
+        each this.snaps as s {
+            let dir = fs.dir_of(s.resolved)
+            let target = dir.is_empty() ? "." : dir
+            if !watched_dirs.has(target) {
+                watched_dirs.add(target)
+                w.add(target) ! {
+                    w.close() _
+                    throw .io("Cannot watch config directory '" + target + "'", "", target)
+                }
+            }
+        }
+        this.watcher = w
+        return w
+    }
+}

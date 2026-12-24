@@ -1,8 +1,8 @@
 # valk-config
 
-`.env` parsing/loading/serialization and layered typed configuration (JSON, TOML, YAML, `.env`, environment variables, typed defaults, and overrides) into `$tag`-annotated classes and structs for [Valk](https://valk-lang.dev).
+`.env` parsing/loading/serialization and layered typed configuration (JSON, TOML, YAML, `.env`, environment variables, CLI flags, typed defaults, profiles, directories/globs, interpolation, hot-reload, and overrides) into `$tag`-annotated classes and structs for [Valk](https://valk-lang.dev).
 
-Requires Valk 0.10.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -42,9 +42,10 @@ class AppConfig {
 fn main() {
     let loader = config.Loader.new()
     loader.add_file("config.toml") ! panic(E.message)
-    loader.add_file("config.local.yaml", false) ! panic(E.message)
+    loader.add_profile_file("config.toml", "production") ! panic(E.message)
     loader.add_dotenv_file(".env") ! panic(E.message)
     loader.add_env("APP_")
+    loader.add_args(core.args())
     loader.set("db.port", "6432")
 
     let cfg = loader.load_strict[AppConfig]() ! panic(E.message)
@@ -65,11 +66,12 @@ let env_cfg = config.load_env[AppConfig]("APP_") ! panic(E.message)
 
 | Use case | Simple / Ergonomic API | High-Performance / Streaming API |
 |---|---|---|
-| Parse `.env` | `parse_dotenv(text)`, `parse_dotenv_with(...)` | `DotenvScanner.new(bytes, opts)` (zero-copy slices), `parse_dotenv_bytes(bytes, opts)` |
-| Format `.env` | `format_dotenv(map, sort_keys: true)` | `format_dotenv_into(map, writer)`, `format_dotenv_in(map, slice)` |
-| Add config layers | `add_json`, `add_toml`, `add_yaml`, `add_dotenv` | `add_json_bytes`, `add_toml_bytes`, `add_yaml_bytes`, `add_dotenv_bytes` (accept `local &[u8]`) |
-| Redacted debug JSON | `redact_debug(cfg, pretty)`, `redact_value(cfg)` | `redact_debug_into(cfg, writer, pretty)`, `redact_debug_in(cfg, slice, pretty)` |
-| Reuse / branch loaders | `Loader.new()`, `Loader.with_options(opts)` | `loader.clear()` (reuse buffers), `loader.clone()` (branch shared base config) |
+| Parse `.env` | `parse_dotenv(text)`, `parse_dotenv_with(...)` | `DotenvScanner.new(bytes, opts)` (zero-copy slices + `reset`/`reuse`), `parse_dotenv_bytes(bytes, opts)` |
+| Format `.env` | `format_dotenv(map, sort_keys: true)`, `write_dotenv_file(path, map)` | `format_dotenv_into(map, writer)`, `format_dotenv_in(map, slice)` |
+| Expand `${VAR}` | `expand_string(text, vars)`, `loader.expand_env(vars)` | `expand_string_into(text, writer, vars)` |
+| Add config layers | `add_json`, `add_toml`, `add_yaml`, `add_dotenv`, `add_file`, `add_profile_file`, `add_dir`, `add_glob`, `add_args` | `add_json_bytes`, `add_toml_bytes`, `add_yaml_bytes`, `add_dotenv_bytes` (accept `local &[u8]`) |
+| Export & redact | `redact_debug`, `redact_toml`, `redact_yaml`, `loader.to_json`/`to_toml`/`to_yaml`/`to_dotenv` | `redact_debug_into`/`_in`, `redact_toml_into`, `redact_yaml_into`, `loader.to_*_into(writer)` |
+| Reuse / branch loaders | `Loader.new()`, `Loader.with_options(opts)`, `loader.sub(prefix)`, `loader.merge(other)` | `loader.clear()` / `reset()` (reuse buffers), `loader.clone()` (branch shared base config) |
 
 ## `.env` Parsing, Loading & Serialization
 
@@ -97,6 +99,7 @@ config.load_dotenv_with(".env", false, config.DotenvOptions { max_entries: 1000 
 // Serialize back to .env format (sorted deterministically by default)
 let env_text = config.format_dotenv(vars)
 config.format_dotenv_into(vars, writer) ! panic("write failed")
+config.write_dotenv_file(".env.generated", vars) ! panic(E.message)
 ```
 
 Supported `.env` syntax:
@@ -105,7 +108,7 @@ Supported `.env` syntax:
 - Unquoted values (trimmed, inline `# comment` after whitespace stripped)
 - Single-quoted (`'...'`) and backtick-quoted (`` `...` ``) literal strings (multiline supported, no escapes or interpolation)
 - Double-quoted strings (`"..."`, multiline supported, `\n`, `\r`, `\t`, `\"`, `\\`, `\$`)
-- POSIX variable interpolation with escapes and short-circuit evaluation: `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`, `${VAR+alt}`, `${VAR:?error}`, `${VAR?error}`
+- POSIX variable interpolation with `\$` and `$$` escapes and short-circuit evaluation: `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`, `${VAR+alt}`, `${VAR:?error}`, `${VAR?error}`
 
 ## Layered Configuration
 
@@ -117,11 +120,38 @@ Supported `.env` syntax:
 - `loader.add_yaml(text)` / `add_yaml_bytes(data)` / `add_yaml_file(path, required: true)`
 - `loader.add_dotenv(text)` / `add_dotenv_bytes(data)` / `add_dotenv_file(path: ".env", required: false)`
 - `loader.add_file(path, required: true)` — dispatches `.json`, `.toml`, `.yaml`, `.yml`, `.env`, and `.env.*`
+- `loader.add_profile_file(base_path, profile, required: false)` — loads profile overlays (e.g. `config.prod.toml`, `.env.staging`)
+- `loader.add_dir(dir_path, required: true, recursive: false)` / `add_glob(pattern, required: false)` — load sorted config files from directories or globs
 - `loader.add_env(prefix: "", separator: "__")` / `add_env_map(values, prefix, separator, source)`
-- `loader.add_map(values, separator: ".")` / `set(key, value)` / `set_value(key, json_val)`
+- `loader.add_args(args, prefix: "--", separator: ".")` — parse CLI flags (`--key=val`, `--key val`, `--flag`, `--no-flag`, stops at `--`)
+- `loader.add_map(values, separator: ".")` / `set(key, value)` / `set_value(key, json_val)` / `remove(path)`
+- `loader.expand_env(extra_vars)` / `LoaderOptions { expand_env: true }` — expand `${VAR}`, `${VAR:-default}`, `${VAR:?err}`, config references (`${db.host}`), and `$$` escapes across all string values
+- `loader.merge(other)` / `loader.sub(prefix)` / `loader.diff(other)` — compose, slice subtrees, and diff config snapshots
 - `loader.use_process_env(false)` — disable `core.getenv` fallback for hermetic tests and sandboxes
-- `loader.clear()` / `loader.clone()` — reset for reuse or branch a base configuration
-- Inspection & query helpers: `source_of(path)`, `has(path)`, `get(path)`, `get_string(path)`, `get_int(path)`, `get_float(path)`, `get_bool(path)`, `keys()`, `value()` (returns a deep clone)
+- `loader.clear()` / `reset()` / `clone()` — reset for reuse or branch a base configuration
+- Inspection & provenance helpers: `source_of(path)`, `history_of(path)`, `sources()`, `layers()`, `files()`, `has(path)`, `get(path)`, `get_string(path)`, `get_int(path)`, `get_float(path)`, `get_bool(path)`, `get_duration(path)`, `get_size(path)`, `keys()`, `value()`
+- Snapshot export & schema redaction: `to_json`/`to_json_into`, `to_toml`/`to_toml_into`, `to_yaml`/`to_yaml_into`, `to_dotenv`, `redact_value[T]()`, `to_redacted_json[T]()`, `to_redacted_toml[T]()`, `to_redacted_yaml[T]()`
+
+## Hot-Reload (`Reloader[T]`)
+
+```rust
+let reloader = config.Reloader[AppConfig].from_files(
+    Array[String]{ "config.toml", "config.local.yaml" },
+    "APP_",
+) ! panic(E.message)
+defer { reloader.close() }
+
+reloader.on_change(fn(old_cfg: AppConfig, new_cfg: AppConfig) {
+    println("Reloaded config v" + reloader.version)
+})
+reloader.on_error(fn(err: config.Error) {
+    println("Keeping previous config after invalid reload: " + err.message)
+})
+
+// Poll on demand or watch continuously in a coroutine (handles atomic editor renames + debouncing)
+let changed = reloader.check() ! panic(E.message)
+// co reloader.watch(50)
+```
 
 ## Strict Decoding, Multi-Error Validation & Hooks
 
@@ -158,6 +188,7 @@ Strings coming from environment variables, `.env`, `add_map`, and `set` coerce a
 - Floating-point numbers (`f32`, `f64`) with `f32` overflow checking
 - Integer enums (numeric values or variant names) and string enums (underlying values or variant names)
 - `valk.time.Duration` (human-readable strings like `"30s"`, `"1h30m"`, `"500ms"`, `"2d3h"`, `"1.5s"`, `"-250ms"`, or numeric milliseconds; also exposed as `config.parse_duration`)
+- `config.ByteSize` (human-readable SI & IEC sizes like `"10MB"`, `"512MiB"`, `"1.5GB"`, `"64Ki"`, `"4096"`, or non-negative byte integers; also exposed as `config.parse_size`)
 - `valk.time.DateTime` (ISO 8601 strings and native TOML/YAML timestamps)
 - `valk.url.Url`
 - `Array[T]`, `HashSet[T]`, `Deque[T]`: comma-separated strings (e.g. `APP_PORTS=80,443,8080`) or native arrays

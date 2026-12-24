@@ -44,6 +44,8 @@ use valk.io
     + max_depth: uint (DEFAULT_MAX_DEPTH)
     /// Whether `$tag(env)` lookups and `.env` interpolation may fall back to the process environment (`core.getenv`, default `true`).
     + use_process_env: bool (true)
+    /// Whether `load`, `load_strict`, and `validate` automatically expand `${VAR}` / `${VAR:-default}` / `${VAR:?err}` placeholders and `$$` escapes across all string values (default `false`).
+    + expand_env: bool (false)
 }
 
 fn clamp_depth(depth: uint) uint {

@@ -10,14 +10,14 @@
         "toml": {
             "src": "github.com/0xlorenz/valk-toml",
             "version": "0.4.x",
-            "current": "0.4.2",
-            "current_hash": "2c52795a86b71f36c70c027f89d5c08a06d1a1ab"
+            "current": "0.4.4",
+            "current_hash": "7305c7863dca5cd53712e3b4059a8cd6cc8d78fc"
         },
         "yaml": {
             "src": "github.com/0xlorenz/valk-yaml",
             "version": "0.3.x",
-            "current": "0.3.2",
-            "current_hash": "b7243d9390a3ac4768600e1e7dea3d83f6713f8d"
+            "current": "0.3.4",
+            "current_hash": "df3fc068594256569ba3d1db9fb843d53950ca9f"
         }
     }
 }

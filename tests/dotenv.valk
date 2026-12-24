@@ -535,3 +535,73 @@ test "dotenv: format_dotenv, format_dotenv_into, format_dotenv_in, and round-tri
     }
     assert(too_small)
 }
+
+test "dotenv: $$ escape, DotenvScanner reset/reuse, and write_dotenv_file" {
+    let text = "
+        HOST=db.internal
+        ESC_UNQUOTED=$${HOST}
+        ESC_DOUBLE=\"cost=$$100 ref=$${HOST}\"
+        ESC_IN_DEF=${UNSET_X:-$$literal}
+        SINGLE_KEEP='$${HOST} $$100'
+        BACKTICK_KEEP=`$${HOST} $$100`
+    "
+    let m = config.parse_dotenv_with(text, null, false) ! { println(E.message) assert(false) return }
+    assert((m.get("ESC_UNQUOTED") !!) == "${HOST}")
+    assert((m.get("ESC_DOUBLE") !!) == "cost=$100 ref=${HOST}")
+    assert((m.get("ESC_IN_DEF") !!) == "$literal")
+    assert((m.get("SINGLE_KEEP") !!) == "$${HOST} $$100")
+    assert((m.get("BACKTICK_KEEP") !!) == "$${HOST} $$100")
+
+    // DotenvScanner.reset() rewinds and re-parses identically
+    let scanner = config.DotenvScanner.new("A=1\nB=${A}-2\n", config.DotenvOptions { use_process_env: false }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let e1 = scanner.next() ! { assert(false) return }
+    assert(isset(e1) && e1.key_string() == "A" && e1.value_string() == "1")
+    let e2 = scanner.next() ! { assert(false) return }
+    assert(isset(e2) && e2.key_string() == "B" && e2.value_string() == "1-2")
+    assert(!isset(scanner.next() ! { assert(false) return }))
+    assert(scanner.count == 2)
+
+    scanner.reset()
+    assert(scanner.count == 0)
+    assert(scanner.line == 1)
+    assert(!scanner.done)
+    let r1 = scanner.next() ! { assert(false) return }
+    assert(isset(r1) && r1.key_string() == "A" && r1.value_string() == "1")
+
+    // DotenvScanner.reuse() rebinds to new input reusing buffers
+    let s2 = scanner.reuse("\xef\xbb\xbfX=hello\nY=world\n", config.DotenvOptions { use_process_env: false }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let u1 = s2.next() ! { assert(false) return }
+    let u2 = s2.next() ! { assert(false) return }
+    assert(isset(u1) && u1.key_string() == "X" && u1.value_string() == "hello")
+    assert(isset(u2) && u2.key_string() == "Y" && u2.value_string() == "world")
+    assert(!isset(s2.next() ! { assert(false) return }))
+
+    // write_dotenv_file round-trips cleanly
+    let path = fs.create_temp_file("valk-cfg-wenv-", ".env") ! { assert(false) return }
+    let to_write = Map[String]{
+        "APP_HOST" => "0.0.0.0"
+        "APP_SECRET" => "p@ss$word\nline2"
+    }
+    config.write_dotenv_file(path, to_write) ! { fs.delete_file(path) _ println(E.message) assert(false) return }
+    let read_back = fs.read(path) ! { fs.delete_file(path) _ assert(false) return }
+    let parsed = config.parse_dotenv_with(read_back, null, false) ! { fs.delete_file(path) _ assert(false) return }
+    assert((parsed.get("APP_HOST") !!) == "0.0.0.0")
+    assert((parsed.get("APP_SECRET") !!) == "p@ss$word\nline2")
+    fs.delete_file(path) _
+
+    // write_dotenv_file error path
+    let write_err = false
+    config.write_dotenv_file("/nonexistent-dir-valk-cfg-xyz/out.env", to_write) ! {
+        assert(E is .io)
+        write_err = true
+    }
+    assert(write_err)
+}

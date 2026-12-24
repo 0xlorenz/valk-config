@@ -2,11 +2,64 @@ use valk.io
 use valk.json
 use valk.time
 use valk.url
+use toml
+use yaml
 
 @ignore_access
 
 global redact_scratch: ByteBuffer (.new(2048))
 global redact_scratch_busy: bool (false)
+
+local struct RedactStack {
+    items: [uint x 32] (.{ 0... })
+    len: uint (0)
+    overflow: ?Array[uint] (null)
+
+    fn contains(node: uint) bool $inline {
+        let n = this.len
+        let inline_n = n < 32 ? n : 32
+        let i: uint = 0
+        while i < inline_n {
+            if this.items[i] == node : return true
+            i++
+        }
+        if n > 32 {
+            let ov = this.overflow
+            if isset(ov) : return ov.contains(node)
+        }
+        return false
+    }
+
+    fn push(node: uint) $inline {
+        let n = this.len
+        if n < 32 {
+            this.items[n] = node
+            this.len = n + 1
+            return
+        }
+        let ov = this.overflow
+        if !isset(ov) {
+            let arr = Array[uint]{}
+            arr.append(node)
+            this.overflow = arr
+        } else {
+            ov.append(node)
+        }
+        this.len++
+    }
+
+    fn pop() $inline {
+        let n = this.len
+        if n == 0 : return
+        if n <= 32 {
+            this.len = n - 1
+            return
+        }
+        let ov = this.overflow
+        if isset(ov) : ov.pop_last() _
+        this.len--
+    }
+}
 
 /// Formats `data` as JSON with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
 ///
@@ -14,7 +67,7 @@ global redact_scratch_busy: bool (false)
 /// `json.Value` DOM tree. Safe to log or print when inspecting loaded configuration.
 + fn redact_debug(data: $T, pretty: bool (false)) String {
     let out = ByteBuffer.new(256)
-    let stack = Array[uint]{}
+    let stack = RedactStack{}
     if pretty : write_redacted[true](data, out, 0, stack)
     else : write_redacted[false](data, out, 0, stack)
     return out.into_string()
@@ -29,14 +82,14 @@ global redact_scratch_busy: bool (false)
     match out {
         ByteBuffer as buf => {
             let before = buf.length
-            let stack = Array[uint]{}
+            let stack = RedactStack{}
             if pretty : write_redacted[true](data, buf, 0, stack)
             else : write_redacted[false](data, buf, 0, stack)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(256)
-            let stack = Array[uint]{}
+            let stack = RedactStack{}
             if pretty : write_redacted[true](data, buf, 0, stack)
             else : write_redacted[false](data, buf, 0, stack)
             io.write_all(out, buf.view(0, buf.length)) !>
@@ -62,7 +115,7 @@ global redact_scratch_busy: bool (false)
             redact_scratch_busy = false
         }
     }
-    let stack = Array[uint]{}
+    let stack = RedactStack{}
     if pretty : write_redacted[true](data, buf, 0, stack)
     else : write_redacted[false](data, buf, 0, stack)
     return copy_buf_into_slice(buf, out) !>
@@ -70,8 +123,29 @@ global redact_scratch_busy: bool (false)
 
 /// Converts `data` into a `json.Value` with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
 + fn redact_value(data: $T) json.Value {
-    let stack = Array[uint]{}
+    let stack = RedactStack{}
     return redact_value_inner(data, stack, 0)
+}
+
+/// Formats `data` as TOML with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
++ fn redact_toml(data: $T, options: toml.EncodeOptions (.{})) String {
+    return toml.encode(redact_value(data), options)
+}
+
+/// Writes `data` encoded as redacted TOML directly to `out` and returns the bytes written.
++ fn redact_toml_into(data: $T, out: io.Writer, options: toml.EncodeOptions (.{})) uint !io.IoError {
+    return toml.encode_into(redact_value(data), out, options) !>
+}
+
+/// Formats `data` as YAML with all `$tag(secret)` fields replaced by `"[REDACTED]"`.
++ fn redact_yaml(data: $T, options: yaml.EncodeOptions (.{})) String {
+    let val = redact_value(data)
+    return yaml.encode_with(val, options) ! yaml.encode(val)
+}
+
+/// Writes `data` encoded as redacted YAML directly to `out` and returns the bytes written.
++ fn redact_yaml_into(data: $T, out: io.Writer, options: yaml.EncodeOptions (.{})) uint !io.IoError {
+    return yaml.encode_to_writer(redact_value(data), out, options) !>
 }
 
 fn write_json_indent(out: ByteBuffer, depth: uint) {
@@ -120,7 +194,7 @@ fn write_json_num_float(out: ByteBuffer, num: float) {
     out.write_f64_ascii_shortest(num)
 }
 
-fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, stack: RedactStack) {
     #if T.$is_nullable
     if !isset(data) {
         out.write("null")
@@ -130,6 +204,8 @@ fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, st
     #elif T.$is_type_of(json.Value)
     json.encode_into(data, out, PRETTY) _
     #elif T.$is_type_of(time.Duration)
+    write_json_str(out, data.to_string())
+    #elif T.$is_type_of(ByteSize)
     write_json_str(out, data.to_string())
     #elif T.$is_type_of(time.DateTime)
     write_json_str(out, data.to_iso8601())
@@ -168,7 +244,7 @@ fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, st
         out.write("\"(recursion)\"")
         return
     }
-    stack.append(node)
+    stack.push(node)
     #end
 
     out.write_byte('{')
@@ -221,17 +297,19 @@ fn write_redacted[const PRETTY: bool](data: $T, out: ByteBuffer, depth: uint, st
     out.write_byte('}')
 
     #if T.$is_pointer
-    stack.pop_last() _
+    stack.pop()
     #end
     #end
 }
 
-fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
+fn redact_value_inner(data: $T, stack: RedactStack, depth: uint) json.Value {
     if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
     #if T.$is_nullable
     if !isset(data) : return null
     return redact_value_inner(data, stack, depth)
     #elif T.$is_type_of(time.Duration)
+    return json.new_string(data.to_string())
+    #elif T.$is_type_of(ByteSize)
     return json.new_string(data.to_string())
     #elif T.$is_type_of(time.DateTime)
     return json.new_string(data.to_iso8601())
@@ -251,7 +329,7 @@ fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
     #if T.$is_pointer
     let node = { @unsafe : <- data.@cast(ptr).@cast(uint) }
     if stack.contains(node) : return json.new_string("(recursion)")
-    stack.append(node)
+    stack.push(node)
     #end
     let out = Map[json.Value]{}
     #loop object data as prop
@@ -280,14 +358,69 @@ fn redact_value_inner(data: $T, stack: Array[uint], depth: uint) json.Value {
     #end
     #end
     #if T.$is_pointer
-    stack.pop_last() _
+    stack.pop()
     #end
     return json.new_object(out)
     #end
 }
 
+fn redact_json_by_schema[T](value: json.Value, depth: uint, max_depth: uint) json.Value {
+    if depth >= max_depth : return clone_json_value(value, depth, max_depth)
+    #if T.$is_nullable
+    if value.is_null : return null
+    return redact_json_by_schema[T.$nonnull](value, depth, max_depth)
+    #elif T.$has_method(redact_config_json)
+    return T.redact_config_json(value, depth, max_depth)
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(ByteSize) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float || T.$has_method(from_config_string) || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    return clone_json_value(value, depth, max_depth)
+    #else
+    if !value.is_object : return clone_json_value(value, depth, max_depth)
+    let out = Map[json.Value]{}
+    each value.object as child, key {
+        let handled = false
+        #loop properties T as prop
+        #if prop.$tag("config") != "-"
+        #if prop.$has_tag("config")
+        let name = prop.$tag("config")
+        #elif prop.$has_tag("json") && prop.$tag("json") != "-"
+        let name = prop.$tag("json")
+        #elif prop.$has_tag("toml") && prop.$tag("toml") != "-"
+        let name = prop.$tag("toml")
+        #elif prop.$has_tag("yaml") && prop.$tag("yaml") != "-"
+        let name = prop.$tag("yaml")
+        #else
+        let name = prop.name
+        #end
+        if !handled && keys_equal_normalized(key, name) {
+            handled = true
+            #if prop.$has_tag("secret")
+            if child.is_null : out.set(key, null)
+            else : out.set(key, json.new_string("[REDACTED]"))
+            #else
+            out.set(key, redact_json_by_schema[prop](child, depth + 1, max_depth))
+            #end
+        }
+        #end
+        #end
+        if !handled {
+            out.set(key, clone_json_value(child, depth + 1, max_depth))
+        }
+    }
+    return json.new_object(out)
+    #end
+}
+
 extend Array[CONFIG_REDACT_ITEM] {
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - static fn redact_config_json(value: json.Value, depth: uint, max_depth: uint) json.Value {
+        if !value.is_array : return clone_json_value(value, depth, max_depth)
+        let out = Array[json.Value].new(value.array.length)
+        each value.array as item {
+            out.append(redact_json_by_schema[CONFIG_REDACT_ITEM](item, depth + 1, max_depth))
+        }
+        return json.new_array(out)
+    }
+
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Array[json.Value]{}
         @unsafe {
@@ -298,7 +431,7 @@ extend Array[CONFIG_REDACT_ITEM] {
         return json.new_array(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -322,8 +455,17 @@ extend Array[CONFIG_REDACT_ITEM] {
 }
 
 extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
+    - static fn redact_config_json(value: json.Value, depth: uint, max_depth: uint) json.Value {
+        if !value.is_object : return clone_json_value(value, depth, max_depth)
+        let out = Map[json.Value]{}
+        each value.object as item, key {
+            out.set(key, redact_json_by_schema[CONFIG_REDACT_VAL](item, depth + 1, max_depth))
+        }
+        return json.new_object(out)
+    }
+
     #if CONFIG_REDACT_KEY.$is_type_of(String)
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Map[json.Value]{}
         each this as item, key {
@@ -332,7 +474,7 @@ extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
         return json.new_object(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -360,7 +502,7 @@ extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
         out.write_byte('}')
     }
     #elif CONFIG_REDACT_KEY.$is_integer && !CONFIG_REDACT_KEY.$is_enum
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Map[json.Value]{}
         each this as item, key {
@@ -369,7 +511,7 @@ extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
         return json.new_object(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -406,8 +548,17 @@ extend HashMap[CONFIG_REDACT_KEY, CONFIG_REDACT_VAL] {
 }
 
 extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
+    - static fn redact_config_json(value: json.Value, depth: uint, max_depth: uint) json.Value {
+        if !value.is_object : return clone_json_value(value, depth, max_depth)
+        let out = Map[json.Value]{}
+        each value.object as item, key {
+            out.set(key, redact_json_by_schema[CONFIG_FREDACT_VAL](item, depth + 1, max_depth))
+        }
+        return json.new_object(out)
+    }
+
     #if CONFIG_FREDACT_KEY.$is_type_of(String)
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Map[json.Value]{}
         each this as item, key {
@@ -416,7 +567,7 @@ extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
         return json.new_object(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -444,7 +595,7 @@ extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
         out.write_byte('}')
     }
     #elif CONFIG_FREDACT_KEY.$is_integer && !CONFIG_FREDACT_KEY.$is_enum
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Map[json.Value]{}
         each this as item, key {
@@ -453,7 +604,7 @@ extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
         return json.new_object(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -490,7 +641,16 @@ extend FlatMap[CONFIG_FREDACT_KEY, CONFIG_FREDACT_VAL] {
 }
 
 extend HashSet[CONFIG_SREDACT_ITEM] {
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - static fn redact_config_json(value: json.Value, depth: uint, max_depth: uint) json.Value {
+        if !value.is_array : return clone_json_value(value, depth, max_depth)
+        let out = Array[json.Value].new(value.array.length)
+        each value.array as item {
+            out.append(redact_json_by_schema[CONFIG_SREDACT_ITEM](item, depth + 1, max_depth))
+        }
+        return json.new_array(out)
+    }
+
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Array[json.Value]{}
         each this as item {
@@ -499,7 +659,7 @@ extend HashSet[CONFIG_SREDACT_ITEM] {
         return json.new_array(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return
@@ -523,7 +683,16 @@ extend HashSet[CONFIG_SREDACT_ITEM] {
 }
 
 extend Deque[CONFIG_DREDACT_ITEM] {
-    - fn to_config_redacted(stack: Array[uint], depth: uint) json.Value {
+    - static fn redact_config_json(value: json.Value, depth: uint, max_depth: uint) json.Value {
+        if !value.is_array : return clone_json_value(value, depth, max_depth)
+        let out = Array[json.Value].new(value.array.length)
+        each value.array as item {
+            out.append(redact_json_by_schema[CONFIG_DREDACT_ITEM](item, depth + 1, max_depth))
+        }
+        return json.new_array(out)
+    }
+
+    - fn to_config_redacted(stack: RedactStack, depth: uint) json.Value {
         if depth >= MAX_DEPTH_CEILING : return json.new_string("(too deep)")
         let result = Array[json.Value]{}
         each this as item {
@@ -532,7 +701,7 @@ extend Deque[CONFIG_DREDACT_ITEM] {
         return json.new_array(result)
     }
 
-    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_config_redacted[const PRETTY: bool](out: ByteBuffer, depth: uint, stack: RedactStack) {
         if depth >= MAX_DEPTH_CEILING {
             out.write("\"(too deep)\"")
             return

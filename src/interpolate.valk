@@ -1,0 +1,493 @@
+use valk.core
+use valk.io
+use valk.json
+
+/// Expands `${VAR}` placeholders and `$$` escapes in `text`.
+///
+/// Supports `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`, `${VAR+alt}`,
+/// `${VAR:?error}`, `${VAR?error}`, nested placeholders with short-circuit evaluation, `$$`
+/// (literal `$`), and `\${` (literal `${`).
+///
+/// Variables are resolved from `vars` first, then from the process environment (`core.getenv`)
+/// when `use_process_env` is `true`. Returns `text` directly with zero extra work when no `$`
+/// appears in `text`.
++ fn expand_string(
+    text: local &[u8],
+    vars: ?Map[String] (null),
+    use_process_env: bool (true),
+    options: DotenvOptions (DotenvOptions{})
+) String !Error {
+    if !bytes_contain_dollar(text) {
+        if options.max_value_bytes > 0 && text.length > options.max_value_bytes {
+            throw .syntax("Expanded value exceeds maximum size of " + options.max_value_bytes + " bytes", "", 0)
+        }
+        return text.to_string()
+    }
+    let out = ByteBuffer.new(text.length + 16)
+    let exp = StringExpander {
+        data: text
+        vars: vars
+        use_process_env: use_process_env
+        max_value_bytes: options.max_value_bytes
+        max_depth: clamp_interp_depth(options.max_interpolation_depth)
+    }
+    exp.expand_into(out) !>
+    return out.into_string()
+}
+
+/// Expands `${VAR}` placeholders and `$$` escapes in `text` directly into `out`, returning the
+/// number of bytes written.
++ fn expand_string_into(
+    text: local &[u8],
+    out: io.Writer,
+    vars: ?Map[String] (null),
+    use_process_env: bool (true),
+    options: DotenvOptions (DotenvOptions{})
+) uint !Error {
+    if !bytes_contain_dollar(text) {
+        if options.max_value_bytes > 0 && text.length > options.max_value_bytes {
+            throw .syntax("Expanded value exceeds maximum size of " + options.max_value_bytes + " bytes", "", 0)
+        }
+        io.write_all(out, text) ! throw .io("Failed writing expanded string", "", "")
+        return text.length
+    }
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            let exp = StringExpander {
+                data: text
+                vars: vars
+                use_process_env: use_process_env
+                max_value_bytes: options.max_value_bytes
+                max_depth: clamp_interp_depth(options.max_interpolation_depth)
+                base_len: before
+            }
+            exp.expand_into(buf) !>
+            return buf.length - before
+        }
+        default => {
+            let tmp = ByteBuffer.new(text.length + 16)
+            let exp = StringExpander {
+                data: text
+                vars: vars
+                use_process_env: use_process_env
+                max_value_bytes: options.max_value_bytes
+                max_depth: clamp_interp_depth(options.max_interpolation_depth)
+            }
+            exp.expand_into(tmp) !>
+            io.write_all(out, tmp.view(0, tmp.length)) ! throw .io("Failed writing expanded string", "", "")
+            return tmp.length
+        }
+    }
+}
+
+fn bytes_contain_dollar(data: local &[u8]) bool {
+    let i: uint = 0
+    while i < data.length {
+        if data[i] == '$' : return true
+        i++
+    }
+    return false
+}
+
+local struct StringExpander {
+    data: local &[u8]
+    pos: uint (0)
+    vars: ?Map[String] (null)
+    loader: ?Loader (null)
+    extra_vars: ?Map[String] (null)
+    active_keys: ?Array[String] (null)
+    use_process_env: bool (true)
+    max_value_bytes: uint (DEFAULT_MAX_VALUE_BYTES)
+    max_depth: uint (DEFAULT_MAX_INTERPOLATION_DEPTH)
+    base_len: uint (0)
+    source: String ("")
+
+    fn check_append(out: ByteBuffer, add_len: uint) !Error {
+        let limit = this.max_value_bytes
+        if limit == 0 : return
+        let written = out.length - this.base_len
+        if written > limit || add_len > limit - written {
+            throw .syntax("Expanded value exceeds maximum size of " + limit + " bytes", this.source, 0)
+        }
+    }
+
+    fn write_byte_checked(out: ByteBuffer, b: u8) !Error {
+        this.check_append(out, 1) !>
+        out.write_byte(b)
+    }
+
+    fn write_slice_checked(out: ByteBuffer, slice: local &[u8]) !Error {
+        if slice.length == 0 : return
+        this.check_append(out, slice.length) !>
+        out.write(slice)
+    }
+
+    fn write_str_checked(out: ByteBuffer, s: String) !Error {
+        if s.bytes == 0 : return
+        this.check_append(out, s.bytes) !>
+        out.write(s)
+    }
+
+    fn lookup_var(name: String, depth: uint) ?String !Error {
+        let extra = this.extra_vars
+        if isset(extra) {
+            let v = extra.get(name) ! null
+            if isset(v) : return v
+        }
+        let vars = this.vars
+        if isset(vars) {
+            let v = vars.get(name) ! null
+            if isset(v) : return v
+        }
+        let ldr = this.loader
+        if isset(ldr) {
+            let ev = ldr.env_values.get(name) ! null
+            if isset(ev) : return ev
+        }
+        if this.use_process_env {
+            let pv = core.getenv(name) ! null
+            if isset(pv) : return pv
+        }
+        if isset(ldr) {
+            let hit = ldr.lookup_path(name)
+            if hit.found {
+                if hit.value.is_string {
+                    let s = hit.value.string
+                    if !bytes_contain_dollar(s) : return s
+                    // Recursively expand config reference with cycle & depth checks
+                    if depth + 1 >= this.max_depth {
+                        throw .syntax("Maximum interpolation depth of " + this.max_depth + " exceeded", this.source, 0)
+                    }
+                    let active = this.active_keys ?? Array[String]{}
+                    let norm_name = normalize_key(name)
+                    if active.contains(norm_name) {
+                        throw .syntax("Cyclic variable interpolation referencing '" + name + "'", this.source, 0)
+                    }
+                    active.append(norm_name)
+                    defer {
+                        active.pop_last() _
+                    }
+                    let nested_buf = ByteBuffer.new(s.bytes + 16)
+                    let nested = StringExpander {
+                        data: s
+                        vars: this.vars
+                        loader: this.loader
+                        extra_vars: this.extra_vars
+                        active_keys: active
+                        use_process_env: this.use_process_env
+                        max_value_bytes: this.max_value_bytes
+                        max_depth: this.max_depth
+                        source: this.source
+                    }
+                    nested.expand_into_at_depth(nested_buf, depth + 1) !>
+                    return nested_buf.into_string()
+                }
+                if hit.value.is_number || hit.value.is_bool {
+                    return hit.value.string
+                }
+            }
+        }
+        return null
+    }
+
+    fn expand_into(out: ByteBuffer) !Error {
+        this.expand_into_at_depth(out, 0) !>
+    }
+
+    fn expand_into_at_depth(out: ByteBuffer, depth: uint) !Error {
+        let span_start = this.pos
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == '\\' && this.pos + 2 < this.data.length && this.data[this.pos + 1] == '$' && this.data[this.pos + 2] == '{' {
+                this.write_slice_checked(out, this.data.view(span_start, this.pos - span_start)) !>
+                this.write_slice_checked(out, "${") !>
+                this.pos += 3
+                span_start = this.pos
+                continue
+            }
+            if ch == '$' && this.pos + 1 < this.data.length {
+                let nxt = this.data[this.pos + 1]
+                if nxt == '$' {
+                    this.write_slice_checked(out, this.data.view(span_start, this.pos - span_start)) !>
+                    this.write_byte_checked(out, '$') !>
+                    this.pos += 2
+                    span_start = this.pos
+                    continue
+                }
+                if nxt == '{' {
+                    this.write_slice_checked(out, this.data.view(span_start, this.pos - span_start)) !>
+                    this.read_interp(out, true, depth) !>
+                    span_start = this.pos
+                    continue
+                }
+            }
+            this.pos++
+        }
+        if span_start < this.data.length {
+            this.write_slice_checked(out, this.data.view(span_start, this.data.length - span_start)) !>
+        }
+    }
+
+    fn read_interp(out: ByteBuffer, evaluate: bool, depth: uint) !Error {
+        if depth >= this.max_depth {
+            throw .syntax("Maximum interpolation depth of " + this.max_depth + " exceeded", this.source, 0)
+        }
+        this.pos += 2 // skip `${`
+
+        let name_start = this.pos
+        let name_end = this.pos
+        let mod = InterpMod.none
+        let closed = false
+
+        while this.pos < this.data.length {
+            let ch = this.data[this.pos]
+            if ch == '}' {
+                name_end = this.pos
+                this.pos++
+                closed = true
+                break
+            }
+            if ch == ':' && this.pos + 1 < this.data.length {
+                let nxt = this.data[this.pos + 1]
+                if nxt == '-' {
+                    name_end = this.pos
+                    this.pos += 2
+                    mod = InterpMod.default_empty
+                    break
+                }
+                if nxt == '+' {
+                    name_end = this.pos
+                    this.pos += 2
+                    mod = InterpMod.alt_nonempty
+                    break
+                }
+                if nxt == '?' {
+                    name_end = this.pos
+                    this.pos += 2
+                    mod = InterpMod.err_empty
+                    break
+                }
+            }
+            if ch == '-' {
+                name_end = this.pos
+                this.pos++
+                mod = InterpMod.default_unset
+                break
+            }
+            if ch == '+' {
+                name_end = this.pos
+                this.pos++
+                mod = InterpMod.alt_set
+                break
+            }
+            if ch == '?' {
+                name_end = this.pos
+                this.pos++
+                mod = InterpMod.err_unset
+                break
+            }
+            this.pos++
+        }
+
+        // Trim horizontal whitespace from variable name without allocating
+        while name_start < name_end && (this.data[name_start] == ' ' || this.data[name_start] == '\t') : name_start++
+        while name_end > name_start && (this.data[name_end - 1] == ' ' || this.data[name_end - 1] == '\t') : name_end--
+
+        let name_empty = name_start == name_end
+        let name = name_empty ? "" : this.data.view(name_start, name_end - name_start).to_string()
+
+        let resolved: ?String = null
+        let need_word = false
+        if evaluate && !name_empty {
+            resolved = this.lookup_var(name, depth) !>
+            match mod {
+                InterpMod.none => need_word = false
+                InterpMod.default_empty => need_word = !isset(resolved) || resolved.is_empty()
+                InterpMod.default_unset => need_word = !isset(resolved)
+                InterpMod.alt_nonempty => need_word = isset(resolved) && !resolved.is_empty()
+                InterpMod.alt_set => need_word = isset(resolved)
+                InterpMod.err_empty => need_word = !isset(resolved) || resolved.is_empty()
+                InterpMod.err_unset => need_word = !isset(resolved)
+            }
+        }
+
+        let word_val = ""
+        if mod != InterpMod.none {
+            let word_buf: ?ByteBuffer = need_word ? ByteBuffer.new(16) : null
+            while this.pos < this.data.length {
+                let ch = this.data[this.pos]
+                if ch == '}' {
+                    this.pos++
+                    closed = true
+                    break
+                }
+                if ch == '\\' && this.pos + 1 < this.data.length {
+                    let nxt = this.data[this.pos + 1]
+                    if nxt == '}' || nxt == '$' {
+                        this.pos += 2
+                        if isset(word_buf) {
+                            this.write_byte_checked(word_buf, nxt) !>
+                        }
+                        continue
+                    }
+                }
+                if ch == '$' && this.pos + 1 < this.data.length {
+                    let nxt = this.data[this.pos + 1]
+                    if nxt == '$' {
+                        this.pos += 2
+                        if isset(word_buf) {
+                            this.write_byte_checked(word_buf, '$') !>
+                        }
+                        continue
+                    }
+                    if nxt == '{' {
+                        let target = word_buf ?? out
+                        this.read_interp(target, need_word, depth + 1) !>
+                        continue
+                    }
+                }
+                this.pos++
+                if isset(word_buf) {
+                    this.write_byte_checked(word_buf, ch) !>
+                }
+            }
+            if isset(word_buf) {
+                word_val = word_buf.into_string()
+            }
+        }
+
+        if !closed {
+            throw .syntax("Unclosed variable interpolation '${...}'", this.source, 0)
+        }
+        if name_empty {
+            throw .syntax("Empty variable name in interpolation '${}'", this.source, 0)
+        }
+        if !evaluate : return
+
+        match mod {
+            InterpMod.none => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved) !>
+                }
+            }
+            InterpMod.default_empty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, resolved) !>
+                } else {
+                    this.write_str_checked(out, word_val) !>
+                }
+            }
+            InterpMod.default_unset => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved) !>
+                } else {
+                    this.write_str_checked(out, word_val) !>
+                }
+            }
+            InterpMod.alt_nonempty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, word_val) !>
+                }
+            }
+            InterpMod.alt_set => {
+                if isset(resolved) {
+                    this.write_str_checked(out, word_val) !>
+                }
+            }
+            InterpMod.err_empty => {
+                if isset(resolved) && !resolved.is_empty() {
+                    this.write_str_checked(out, resolved) !>
+                } else {
+                    let msg = word_val.is_empty() ? "Variable '" + name + "' is unset or empty" : word_val
+                    throw .syntax(msg, this.source, 0)
+                }
+            }
+            InterpMod.err_unset => {
+                if isset(resolved) {
+                    this.write_str_checked(out, resolved) !>
+                } else {
+                    let msg = word_val.is_empty() ? "Variable '" + name + "' is unset" : word_val
+                    throw .syntax(msg, this.source, 0)
+                }
+            }
+        }
+    }
+}
+
+fn expand_loader_map(
+    loader: Loader,
+    map: Map[json.Value],
+    prefix: String,
+    extra_vars: ?Map[String],
+    depth: uint,
+    max_depth: uint
+) !Error {
+    if depth >= max_depth : return
+    let max_val = loader.options.max_value_bytes
+    let max_interp = clamp_interp_depth(loader.options.max_interpolation_depth)
+    let use_proc = loader.options.use_process_env
+    each map as val, key {
+        let path = prefix.is_empty() ? key : prefix + "." + key
+        if val.is_string {
+            let s = val.string
+            if !bytes_contain_dollar(s) : continue
+            let src = loader.source_of(path) ?? ""
+            let out = ByteBuffer.new(s.bytes + 16)
+            let active = Array[String]{ normalize_key(path) }
+            let exp = StringExpander {
+                data: s
+                loader: loader
+                extra_vars: extra_vars
+                active_keys: active
+                use_process_env: use_proc
+                max_value_bytes: max_val
+                max_depth: max_interp
+                source: src
+            }
+            exp.expand_into(out) !>
+            map.set(key, json.new_string(out.into_string()))
+        } else if val.is_object {
+            expand_loader_map(loader, val.object, path, extra_vars, depth + 1, max_depth) !>
+        } else if val.is_array {
+            expand_loader_array(loader, val.array, path, extra_vars, depth + 1, max_depth) !>
+        }
+    }
+}
+
+fn expand_loader_array(
+    loader: Loader,
+    arr: Array[json.Value],
+    prefix: String,
+    extra_vars: ?Map[String],
+    depth: uint,
+    max_depth: uint
+) !Error {
+    if depth >= max_depth : return
+    let max_val = loader.options.max_value_bytes
+    let max_interp = clamp_interp_depth(loader.options.max_interpolation_depth)
+    let use_proc = loader.options.use_process_env
+    let src = loader.source_of(prefix) ?? ""
+    each arr as item, idx {
+        if item.is_string {
+            let s = item.string
+            if !bytes_contain_dollar(s) : continue
+            let out = ByteBuffer.new(s.bytes + 16)
+            let exp = StringExpander {
+                data: s
+                loader: loader
+                extra_vars: extra_vars
+                use_process_env: use_proc
+                max_value_bytes: max_val
+                max_depth: max_interp
+                source: src
+            }
+            exp.expand_into(out) !>
+            arr.set(idx, json.new_string(out.into_string())) _
+        } else if item.is_object {
+            expand_loader_map(loader, item.object, prefix + "[" + idx + "]", extra_vars, depth + 1, max_depth) !>
+        } else if item.is_array {
+            expand_loader_array(loader, item.array, prefix + "[" + idx + "]", extra_vars, depth + 1, max_depth) !>
+        }
+    }
+}

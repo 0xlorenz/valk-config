@@ -1,0 +1,631 @@
+use config
+use valk.fs
+use valk.io
+use valk.time
+
+class SizeConfig {
+    max_body: config.ByteSize (config.ByteSize.of_mib(10))
+    cache: config.ByteSize (config.ByteSize.of_bytes(0))
+    raw_bytes: config.ByteSize (config.ByteSize.of_bytes(0))
+    secret_limit: config.ByteSize (config.ByteSize.of_kb(1)) $tag(secret)
+}
+
+class InterpDb {
+    host: String ("localhost")
+    port: uint (5432)
+    url: String ("")
+    price: String ("")
+}
+
+class InterpApp {
+    env: String ("dev")
+    db: InterpDb
+    tags: Array[String] (.{})
+}
+
+class SubDb {
+    host: String ("localhost")
+    port: uint (5432)
+    password: String ("") $tag(secret)
+}
+
+class SecretItem {
+    name: String ("item")
+    token: String ("") $tag(secret)
+}
+
+class FullApp {
+    name: String ("app")
+    debug: bool (false)
+    db: SubDb
+    items: Array[SecretItem] (.{})
+    services: Map[SecretItem] (.{})
+}
+
+class ReloadCfg {
+    name: String ("init")
+    port: uint (8080)
+    debug: bool (false)
+}
+
+class FeatureCountingWriter is io.Writer {
+    buf: ByteBuffer (.new(64))
+    writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        return this.buf.write(data)
+    }
+}
+
+test "size: parse_size, ByteSize arithmetic, formatting, and typed decoding" {
+    assert((config.parse_size("0") !!).bytes == 0)
+    assert((config.parse_size("4096") !!).bytes == 4096)
+    assert((config.parse_size("100B") !!).bytes == 100)
+    assert((config.parse_size("100 b") !!).bytes == 100)
+    assert((config.parse_size("10KB") !!).bytes == 10_000)
+    assert((config.parse_size("10k") !!).bytes == 10_000)
+    assert((config.parse_size("10KiB") !!).bytes == 10_240)
+    assert((config.parse_size("10Ki") !!).bytes == 10_240)
+    assert((config.parse_size("5MB") !!).bytes == 5_000_000)
+    assert((config.parse_size("5MiB") !!).bytes == 5_242_880)
+    assert((config.parse_size("1.5GB") !!).bytes == 1_500_000_000)
+    assert((config.parse_size("1.5GiB") !!).bytes == 1_610_612_736)
+    assert((config.parse_size("2TB") !!).bytes == 2_000_000_000_000)
+    assert((config.parse_size("2TiB") !!).bytes == 2_199_023_255_552)
+    assert((config.parse_size("1PB") !!).bytes == 1_000_000_000_000_000)
+    assert((config.parse_size("1PiB") !!).bytes == 1_125_899_906_842_624)
+    assert((config.ByteSize.parse("  64 mib ") !!).bytes == 67_108_864)
+
+    // Constructors, getters, operators
+    let a = config.ByteSize.of_mib(2)
+    let b = config.ByteSize.of_kib(512)
+    assert(a.mib() > 1.99 && a.mib() < 2.01)
+    assert(b.kib() > 511.99 && b.kib() < 512.01)
+    assert(config.ByteSize.of_gb(1).gb() > 0.99)
+    assert(config.ByteSize.of_gib(1).gib() > 0.99)
+    assert(config.ByteSize.of_mb(3).mb() > 2.99)
+    assert(config.ByteSize.of_kb(4).kb() > 3.99)
+    assert(a > b)
+    assert(b < a)
+    assert(a >= a)
+    assert(b <= b)
+    assert((a + b).bytes == 2_621_440)
+    assert((a - b).bytes == 1_572_864)
+
+    // Formatting (to_string, to_string_in, to_string_into) and round-trip
+    assert(config.ByteSize.of_bytes(0).to_string() == "0B")
+    assert(config.ByteSize.of_bytes(1536).to_string() == "1536B")
+    assert(config.ByteSize.of_mib(64).to_string() == "64MiB")
+    assert(config.ByteSize.of_mb(10).to_string() == "10MB")
+    assert(config.ByteSize.of_gib(2).to_string() == "2GiB")
+    assert(config.ByteSize.of_tb(3).to_string() == "3TB")
+    assert(config.ByteSize.of_tib(1).to_string() == "1TiB")
+
+    let stack_buf = [u8]{ 0 x 32 }
+    let n = config.ByteSize.of_mib(512).to_string_in(stack_buf) ! { assert(false) return }
+    assert(stack_buf.view(0, n).to_string() == "512MiB")
+
+    let tiny = [u8]{ 0 x 2 }
+    let small_err = false
+    config.ByteSize.of_mib(512).to_string_in(tiny) ! {
+        assert(E == .write)
+        small_err = true
+    }
+    assert(small_err)
+
+    let cw = FeatureCountingWriter{}
+    let nw = config.ByteSize.of_gb(4).to_string_into(cw) ! { assert(false) return }
+    assert(nw == 3)
+    assert(cw.buf.to_string() == "4GB")
+
+    // Invalid inputs
+    let bad_inputs = Array[String]{ "", "   ", "-10MB", "10XB", "1.MB", "abc", "999999999999999999999B", "999999999PB" }
+    each bad_inputs as bad {
+        let failed = false
+        config.parse_size(bad) ! {
+            assert(E is .syntax)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Typed decoding + Loader.get_size + Loader.get_duration + redaction + add_defaults
+    let loader = config.Loader.new()
+    loader.add_toml("
+        max_body = \"256MiB\"
+        cache = \"1.5GB\"
+        raw_bytes = 8192
+        secret_limit = \"4KiB\"
+        timeout = \"2m30s\"
+    ") ! { println(E.message) assert(false) return }
+
+    let gs = loader.get_size("max_body")
+    assert(isset(gs) && gs.bytes == 268_435_456)
+    let gr = loader.get_size("raw_bytes")
+    assert(isset(gr) && gr.bytes == 8192)
+    let gd = loader.get_duration("timeout")
+    assert(isset(gd) && gd.seconds() == 150)
+    assert(!isset(loader.get_size("missing")))
+    assert(!isset(loader.get_duration("missing")))
+
+    let cfg = loader.load[SizeConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg.max_body == config.ByteSize.of_mib(256))
+    assert(cfg.cache.bytes == 1_500_000_000)
+    assert(cfg.raw_bytes.bytes == 8192)
+    assert(cfg.secret_limit == config.ByteSize.of_kib(4))
+
+    let dbg = config.redact_debug(cfg)
+    assert(dbg.contains("\"max_body\":\"256MiB\""))
+    assert(dbg.contains("\"secret_limit\":\"[REDACTED]\""))
+    assert(!dbg.contains("4KiB"))
+
+    // Negative number rejected for ByteSize
+    let lbad = config.Loader.new()
+    lbad.add_json("{\"max_body\": -5}") ! { assert(false) return }
+    let neg_err = false
+    lbad.load[SizeConfig]() ! { assert(E is .type) neg_err = true }
+    assert(neg_err)
+
+    // add_defaults preserves ByteSize cleanly
+    let ldef = config.Loader.new()
+    ldef.add_defaults(cfg)
+    let cfg2 = ldef.load[SizeConfig]() ! { println(E.message) assert(false) return }
+    assert(cfg2.max_body == cfg.max_body)
+    assert(cfg2.cache == cfg.cache)
+}
+
+test "interpolate: expand_string, expand_string_into, Loader.expand_env, and LoaderOptions.expand_env" {
+    let vars = Map[String]{
+        "HOST" => "db.prod"
+        "PORT" => "5432"
+        "EMPTY" => ""
+    }
+
+    // Fast path (no $)
+    assert((config.expand_string("plain text", vars, false) !!) == "plain text")
+
+    // Modifiers, nested defaults, short-circuit, $$ and \${ escapes
+    assert((config.expand_string("postgres://${HOST}:${PORT}/app", vars, false) !!) == "postgres://db.prod:5432/app")
+    assert((config.expand_string("${MISSING:-fallback}", vars, false) !!) == "fallback")
+    assert((config.expand_string("${EMPTY:-empty-def}", vars, false) !!) == "empty-def")
+    assert((config.expand_string("${EMPTY-unset-def}", vars, false) !!) == "")
+    assert((config.expand_string("${MISSING-unset-def}", vars, false) !!) == "unset-def")
+    assert((config.expand_string("${HOST:+has-host}", vars, false) !!) == "has-host")
+    assert((config.expand_string("${EMPTY:+has-host}", vars, false) !!) == "")
+    assert((config.expand_string("${EMPTY+is-set}", vars, false) !!) == "is-set")
+    assert((config.expand_string("${HOST:?${MISSING:?never}}", vars, false) !!) == "db.prod")
+    assert((config.expand_string("cost=$$100 literal=$${HOST} slash=\\${PORT}", vars, false) !!) == "cost=$100 literal=${HOST} slash=${PORT}")
+    assert((config.expand_string("${MISSING:-$${HOST}}", vars, false) !!) == "${HOST}")
+
+    // expand_string_into with ByteBuffer and custom io.Writer
+    let bb = ByteBuffer.new(32)
+    let n1 = config.expand_string_into("h=${HOST}", bb, vars, false) ! { assert(false) return }
+    assert(n1 == 9 && bb.to_string() == "h=db.prod")
+
+    let cw = FeatureCountingWriter{}
+    let n2 = config.expand_string_into("p=${PORT}", cw, vars, false) ! { assert(false) return }
+    assert(n2 == 6 && cw.buf.to_string() == "p=5432")
+
+    // Error paths: :? error, unclosed ${, empty ${}, max depth, max_value_bytes
+    let err_req = false
+    config.expand_string("${MISSING:?DB_PASS is required}", vars, false) ! {
+        assert(E is .syntax)
+        assert(E.message == "DB_PASS is required")
+        err_req = true
+    }
+    assert(err_req)
+
+    let err_unclosed = false
+    config.expand_string("x=${HOST", vars, false) ! { assert(E is .syntax) err_unclosed = true }
+    assert(err_unclosed)
+
+    let err_empty = false
+    config.expand_string("x=${}", vars, false) ! { assert(E is .syntax) err_empty = true }
+    assert(err_empty)
+
+    let err_len = false
+    config.expand_string("${HOST}-${HOST}", vars, false, config.DotenvOptions { max_value_bytes: 8 }) ! {
+        assert(E is .syntax)
+        err_len = true
+    }
+    assert(err_len)
+
+    // Loader.expand_env resolves extra_vars > env layers > config references, including arrays
+    let loader = config.Loader.new().use_process_env(false)
+    loader.add_toml("
+        env = \"${APP_ENV:-staging}\"
+        tags = [\"env:${APP_ENV:-staging}\", \"host:${db.host}\"]
+
+        [db]
+        host = \"${DB_HOST:-127.0.0.1}\"
+        port = 6432
+        url = \"postgres://${DB_USER:-app}@${db.host}:${db.port}/${env}\"
+        price = \"$$49\"
+    ", "app.toml") ! { println(E.message) assert(false) return }
+    loader.add_dotenv("DB_HOST=pg.internal\nDB_USER=billing\n", "IGNORE_", "__", ".env") ! { assert(false) return }
+
+    // With LoaderOptions.expand_env = true, load() expands without mutating raw template
+    loader.set_options(config.LoaderOptions { use_process_env: false, expand_env: true })
+    let cfg1 = loader.load[InterpApp]() ! { println(E.message) assert(false) return }
+    assert(cfg1.env == "staging")
+    assert(cfg1.db.host == "pg.internal")
+    assert(cfg1.db.url == "postgres://billing@pg.internal:6432/staging")
+    assert(cfg1.db.price == "$49")
+    assert((cfg1.tags.get(0) !!) == "env:staging")
+    assert((cfg1.tags.get(1) !!) == "host:pg.internal")
+
+    // Raw loader still has the template; updating env re-evaluates cleanly!
+    loader.add_env_map(Map[String]{ "APP_ENV" => "production" }, "IGNORE_")
+    let cfg2 = loader.load[InterpApp]() ! { println(E.message) assert(false) return }
+    assert(cfg2.env == "production")
+    assert(cfg2.db.url == "postgres://billing@pg.internal:6432/production")
+
+    // Explicit expand_env(extra_vars) mutates in place
+    loader.expand_env(Map[String]{ "APP_ENV" => "canary" }) ! { println(E.message) assert(false) return }
+    assert((loader.get_string("env") ?? "") == "canary")
+    assert((loader.get_string("db.url") ?? "") == "postgres://billing@pg.internal:6432/canary")
+
+    // Cyclic config self-reference fails cleanly instead of overflowing stack
+    let cyc = config.Loader.new().use_process_env(false)
+    cyc.add_json("{\"a\": \"${b}\", \"b\": \"${a}\"}") ! { assert(false) return }
+    let cyc_err = false
+    cyc.expand_env() ! {
+        assert(E is .syntax)
+        assert(E.message.contains("Cyclic"))
+        cyc_err = true
+    }
+    assert(cyc_err)
+}
+
+test "loader: add_profile_file, add_dir, add_glob, and add_args" {
+    let dir = fs.create_temp_dir("valk-cfg-multi-") ! { assert(false) return }
+    let sub = fs.add(dir, "extra")
+    fs.create_dir(sub) ! { fs.delete_all(dir) _ assert(false) return }
+
+    fs.write(fs.add(dir, "01-base.toml"), "name = \"base\"\n[db]\nhost = \"h1\"\nport = 5432\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, "01-base.prod.toml"), "[db]\nhost = \"prod-db\"\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, "02-override.yaml"), "debug: true\ndb:\n  host: yaml-db\n  port: 6432\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, "03-final.toml"), "[db]\nhost = \"toml-final\"\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, "README.md"), "# ignored file\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, ".env"), "APP_NAME=env-base\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(dir, ".env.prod"), "APP_NAME=env-prod\n") ! { fs.delete_all(dir) _ assert(false) return }
+    fs.write(fs.add(sub, "03-nested.json"), "{\"db\": {\"password\": \"nested-pw\"}}") ! { fs.delete_all(dir) _ assert(false) return }
+
+    // add_profile_file for TOML and .env
+    let lp = config.Loader.new()
+    lp.add_file(fs.add(dir, "01-base.toml")) ! { fs.delete_all(dir) _ assert(false) return }
+    lp.add_profile_file(fs.add(dir, "01-base.toml"), "prod") ! { fs.delete_all(dir) _ assert(false) return }
+    lp.add_profile_file(fs.add(dir, "01-base.toml"), "") ! { fs.delete_all(dir) _ assert(false) return }
+    lp.add_profile_file(fs.add(dir, "01-base.toml"), "missing-profile", false) ! { fs.delete_all(dir) _ assert(false) return }
+    lp.add_profile_file(fs.add(dir, ".env"), "prod") ! { fs.delete_all(dir) _ assert(false) return }
+    assert((lp.get_string("db.host") ?? "") == "prod-db")
+    assert((lp.get_int("db.port") ?? 0) == 5432)
+    assert((lp.get_string("app_name") ?? "") == "env-prod")
+
+    let prof_req_err = false
+    lp.add_profile_file(fs.add(dir, "01-base.toml"), "does-not-exist", true) ! {
+        assert(E is .io)
+        prof_req_err = true
+    }
+    assert(prof_req_err)
+
+    // add_dir (non-recursive & recursive): loads in sorted lexicographical order
+    let ld = config.Loader.new()
+    ld.add_dir(dir, true, false) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert((ld.get_string("db.host") ?? "") == "toml-final")
+    assert((ld.get_int("db.port") ?? 0) == 6432)
+    assert(!ld.has("db.password"))
+
+    let ldr = config.Loader.new()
+    ldr.add_dir(dir, true, true) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert((ldr.get_string("db.password") ?? "") == "nested-pw")
+
+    let dir_err = false
+    config.Loader.new().add_dir(fs.add(dir, "nope"), true) ! { assert(E is .io) dir_err = true }
+    assert(dir_err)
+    config.Loader.new().add_dir(fs.add(dir, "nope"), false) ! { fs.delete_all(dir) _ assert(false) return }
+
+    // add_glob
+    let lg = config.Loader.new()
+    lg.add_glob(fs.add(dir, "*.toml"), true) ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert((lg.get_string("db.host") ?? "") == "toml-final")
+    assert(lg.files().length == 3)
+
+    let glob_err = false
+    config.Loader.new().add_glob(fs.add(dir, "*.nonexistent"), true) ! { assert(E is .io) glob_err = true }
+    assert(glob_err)
+    config.Loader.new().add_glob(fs.add(dir, "*.nonexistent"), false) ! { fs.delete_all(dir) _ assert(false) return }
+
+    // add_args: --key=val, --key val, --flag, --no-flag, -- stop, ignores positional args
+    let la = config.Loader.new()
+    la.add_toml("name = \"from-file\"\ndebug = true\n[db]\nhost = \"old\"\nport = 5432\n") ! { fs.delete_all(dir) _ assert(false) return }
+    la.add_args(Array[String]{
+        "my-binary"
+        "serve"
+        "--name=cli-app"
+        "--db.port"
+        "7777"
+        "--no-debug"
+        "--db.host=cli-host"
+        "--"
+        "--name=ignored-after-dash"
+    })
+    let ca = la.load[FullApp]() ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert(ca.name == "cli-app")
+    assert(ca.debug == false)
+    assert(ca.db.host == "cli-host")
+    assert(ca.db.port == 7777)
+    assert((la.source_of("db.port") ?? "") == "cli:--db.port")
+
+    // Standalone --debug sets true
+    let lb = config.Loader.new()
+    lb.add_args(Array[String]{ "--debug", "--name", "svc2" })
+    let cb = lb.load[FullApp]() ! { fs.delete_all(dir) _ println(E.message) assert(false) return }
+    assert(cb.debug == true)
+    assert(cb.name == "svc2")
+
+    fs.delete_all(dir) _
+}
+
+test "loader: merge, sub, remove, provenance history/sources/layers, and diff" {
+    let base = config.Loader.new()
+    base.add_json("{\"name\": \"svc\", \"debug\": false, \"db\": {\"host\": \"h1\", \"port\": 5432, \"password\": \"s1\"}}", "base.json") ! { assert(false) return }
+    base.add_toml("[db]\nport = 6432\n", "override.toml") ! { assert(false) return }
+
+    // history_of tracks full override chain
+    let hist = base.history_of("db.port")
+    assert(hist.length == 2)
+    assert((hist.get(0) !!) == "base.json")
+    assert((hist.get(1) !!) == "override.toml")
+    assert(base.history_of("missing").length == 0)
+
+    // sources() & layers()
+    let srcs = base.sources()
+    assert((srcs.get("name") !!) == "base.json")
+    assert((srcs.get("db.port") !!) == "override.toml")
+    let lyrs = base.layers()
+    assert(lyrs.length == 2)
+    assert((lyrs.get(0) !!) == "base.json")
+    assert((lyrs.get(1) !!) == "override.toml")
+
+    // sub("db") extracts independent subtree with rebased paths & provenance
+    let db_sub = base.sub("db")
+    let db_cfg = db_sub.load[SubDb]() ! { println(E.message) assert(false) return }
+    assert(db_cfg.host == "h1")
+    assert(db_cfg.port == 6432)
+    assert((db_sub.source_of("host") ?? "") == "base.json")
+    assert((db_sub.source_of("port") ?? "") == "override.toml")
+    assert(db_sub.history_of("port").length == 2)
+    // Mutating sub does not affect parent
+    db_sub.set("host", "mutated")
+    assert((base.get_string("db.host") ?? "") == "h1")
+    assert(base.sub("nonexistent").keys().length == 0)
+
+    // merge combines another Loader on top without mutating it
+    let patch = config.Loader.new()
+    patch.add_yaml("debug: true\ndb:\n  host: h2\n", "patch.yaml") ! { assert(false) return }
+    let merged = base.clone()
+    merged.merge(patch) ! { println(E.message) assert(false) return }
+    assert((merged.get_bool("debug") ?? false) == true)
+    assert((merged.get_string("db.host") ?? "") == "h2")
+    assert((merged.get_int("db.port") ?? 0) == 6432)
+    assert((merged.source_of("db.host") ?? "") == "patch.yaml")
+    let h_host = merged.history_of("db.host")
+    assert(h_host.length == 2 && (h_host.get(0) !!) == "base.json" && (h_host.get(1) !!) == "patch.yaml")
+    // patch untouched
+    assert(!patch.has("name"))
+
+    // diff between base and merged (plus an added and removed key)
+    merged.set("extra", "added-val")
+    assert(merged.remove("db.password"))
+    assert(!merged.remove("db.password"))
+    assert(!merged.has("db.password"))
+    assert(!isset(merged.source_of("db.password")))
+
+    let diffs = base.diff(merged)
+    // Expected sorted diffs: db.host (changed), db.password (removed), debug (changed), extra (added)
+    assert(diffs.length == 4)
+    let d0 = diffs.get(0) !!
+    let d1 = diffs.get(1) !!
+    let d2 = diffs.get(2) !!
+    let d3 = diffs.get(3) !!
+    assert(d0.path == "db.host" && d0.kind == config.DiffKind.changed && d0.old_value.string == "h1" && d0.new_value.string == "h2" && d0.old_source == "base.json" && d0.new_source == "patch.yaml")
+    assert(d1.path == "db.password" && d1.kind == config.DiffKind.removed && d1.old_value.string == "s1")
+    assert(d2.path == "debug" && d2.kind == config.DiffKind.changed && d2.old_value.bool == false && d2.new_value.bool == true)
+    assert(d3.path == "extra" && d3.kind == config.DiffKind.added && d3.new_value.string == "added-val" && d3.new_source == "override")
+
+    // reset() clears everything
+    merged.reset()
+    assert(merged.keys().length == 0)
+    assert(merged.layers().length == 0)
+}
+
+test "export & redact: to_json/to_toml/to_yaml/to_dotenv and multi-format redaction" {
+    let loader = config.Loader.new()
+    loader.add_json("{
+        \"name\": \"billing\",
+        \"debug\": true,
+        \"db\": { \"host\": \"pg.local\", \"port\": 5432, \"password\": \"top-secret-pw\" },
+        \"items\": [{ \"name\": \"i1\", \"token\": \"item-secret-1\" }],
+        \"services\": { \"auth\": { \"name\": \"auth-svc\", \"token\": \"svc-secret-2\" } }
+    }") ! { assert(false) return }
+
+    // Raw exports
+    let j = loader.to_json(true)
+    assert(j.contains("\"name\": \"billing\""))
+    let jb = ByteBuffer.new(64)
+    let jn = loader.to_json_into(jb) ! { assert(false) return }
+    assert(jn == jb.length && jb.to_string().contains("\"billing\""))
+
+    let t = loader.to_toml()
+    assert(t.contains("name = \"billing\""))
+    let tb = ByteBuffer.new(64)
+    let tn = loader.to_toml_into(tb) ! { assert(false) return }
+    assert(tn == tb.length && tb.to_string().contains("host = \"pg.local\""))
+
+    let y = loader.to_yaml()
+    assert(y.contains("name: billing"))
+    let yb = ByteBuffer.new(64)
+    let yn = loader.to_yaml_into(yb) ! { assert(false) return }
+    assert(yn == yb.length && yb.to_string().contains("pg.local"))
+
+    let env_dump = loader.to_dotenv("APP_")
+    let env_parsed = config.parse_dotenv_with(env_dump, null, false) ! { assert(false) return }
+    assert((env_parsed.get("APP_NAME") !!) == "billing")
+    assert((env_parsed.get("APP_DB__HOST") !!) == "pg.local")
+    assert((env_parsed.get("APP_DB__PORT") !!) == "5432")
+
+    // Loader-level schema redaction (JSON, TOML, YAML) redacts struct, array, and map secrets!
+    let rj = loader.to_redacted_json[FullApp]()
+    assert(rj.contains("\"password\":\"[REDACTED]\""))
+    assert(rj.contains("\"token\":\"[REDACTED]\""))
+    assert(!rj.contains("top-secret-pw"))
+    assert(!rj.contains("item-secret-1"))
+    assert(!rj.contains("svc-secret-2"))
+
+    let rt = loader.to_redacted_toml[FullApp]()
+    assert(rt.contains("password = \"[REDACTED]\""))
+    assert(!rt.contains("top-secret-pw"))
+    assert(!rt.contains("item-secret-1"))
+    assert(!rt.contains("svc-secret-2"))
+
+    let ry = loader.to_redacted_yaml[FullApp]()
+    assert(ry.contains("[REDACTED]"))
+    assert(!ry.contains("top-secret-pw"))
+    assert(!ry.contains("item-secret-1"))
+    assert(!ry.contains("svc-secret-2"))
+
+    // Typed redact_toml / redact_toml_into / redact_yaml / redact_yaml_into
+    let cfg = loader.load[FullApp]() ! { println(E.message) assert(false) return }
+    let tr = config.redact_toml(cfg)
+    assert(tr.contains("password = \"[REDACTED]\""))
+    assert(!tr.contains("top-secret-pw"))
+    assert(!tr.contains("item-secret-1"))
+    assert(!tr.contains("svc-secret-2"))
+
+    let trb = ByteBuffer.new(64)
+    let trn = config.redact_toml_into(cfg, trb) ! { assert(false) return }
+    assert(trn == tr.bytes && trb.to_string() == tr)
+
+    let yr = config.redact_yaml(cfg)
+    assert(yr.contains("[REDACTED]"))
+    assert(!yr.contains("top-secret-pw"))
+    assert(!yr.contains("item-secret-1"))
+    assert(!yr.contains("svc-secret-2"))
+
+    let yrb = ByteBuffer.new(64)
+    let yrn = config.redact_yaml_into(cfg, yrb) ! { assert(false) return }
+    assert(yrn == yr.bytes && yrb.to_string() == yr)
+}
+
+class ReloadSpy {
+    changes: uint (0)
+    errors: uint (0)
+    last_old: String ("")
+    last_new: String ("")
+}
+
+test "reload: Reloader check, reload, rollback on error, callbacks, and watch_once" {
+    let dir = fs.create_temp_dir("valk-cfg-reload-") ! { assert(false) return }
+    let cfg_path = fs.add(dir, "app.toml")
+    fs.write(cfg_path, "name = \"v1\"\nport = 8080\ndebug = false\n") ! { fs.delete_all(dir) _ assert(false) return }
+
+    let reloader = config.Reloader[ReloadCfg].from_files(Array[String]{ cfg_path }) ! {
+        fs.delete_all(dir) _
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer {
+        reloader.close()
+        fs.delete_all(dir) _
+    }
+
+    assert(reloader.version == 1)
+    assert(reloader.current.name == "v1")
+    assert(reloader.current.port == 8080)
+    assert(reloader.paths.length == 1)
+
+    let spy = ReloadSpy{}
+    reloader.on_change(fn(old_cfg: ReloadCfg, new_cfg: ReloadCfg) {
+        spy.changes++
+        spy.last_old = old_cfg.name
+        spy.last_new = new_cfg.name
+    })
+    reloader.on_error(fn(_: config.Error) {
+        spy.errors++
+    })
+
+    // Unchanged check returns false
+    let c0 = reloader.check() ! { assert(false) return }
+    assert(!c0)
+    assert(spy.changes == 0)
+
+    // Modify file (write different length so size+mtime definitely change)
+    fs.write(cfg_path, "name = \"v2-updated\"\nport = 9090\ndebug = true\n") ! { assert(false) return }
+    let c1 = reloader.check() ! { println(E.message) assert(false) return }
+    assert(c1)
+    assert(reloader.version == 2)
+    assert(reloader.current.name == "v2-updated")
+    assert(reloader.current.port == 9090)
+    assert(reloader.current.debug == true)
+    assert(spy.changes == 1)
+    assert(spy.last_old == "v1" && spy.last_new == "v2-updated")
+
+    // Invalid file edit keeps previous valid config intact!
+    fs.write(cfg_path, "name = \"unclosed\nport = \"bad\"\n") ! { assert(false) return }
+    let got_bad = false
+    reloader.check() ! {
+        assert(E is .syntax)
+        got_bad = true
+    }
+    assert(got_bad)
+    assert(reloader.version == 2)
+    assert(reloader.current.name == "v2-updated")
+    assert(reloader.current.port == 9090)
+    assert(spy.changes == 1)
+
+    // Recover with valid file
+    fs.write(cfg_path, "name = \"v3-recovered\"\nport = 9191\n") ! { assert(false) return }
+    let c2 = reloader.check() ! { println(E.message) assert(false) return }
+    assert(c2)
+    assert(reloader.version == 3)
+    assert(reloader.current.name == "v3-recovered")
+    assert(reloader.current.port == 9191)
+    assert(spy.changes == 2)
+
+    // watch_once times out cleanly when nothing changes
+    let timed_out = reloader.watch_once(30, 10) ! { println(E.message) assert(false) return }
+    assert(!timed_out)
+
+    // watch_once detects atomic temp-file + rename save from background coroutine
+    let tmp_path = fs.add(dir, "app.toml.tmp")
+    co fn() {
+        time.sleep_ms(30)
+        fs.write(tmp_path, "name = \"v4-watched\"\nport = 9292\n") ! return
+        fs.move(tmp_path, cfg_path) ! return
+    }()
+    let watched = reloader.watch_once(2000, 20) ! { println(E.message) assert(false) return }
+    assert(watched)
+    assert(reloader.version == 4)
+    assert(reloader.current.name == "v4-watched")
+    assert(reloader.current.port == 9292)
+    assert(spy.changes == 3)
+
+    // Continuous watch() handles both invalid edits (on_error) and valid updates (on_change)
+    co fn() {
+        time.sleep_ms(30)
+        fs.write(cfg_path, "broken = [unclosed\n") ! return
+        time.sleep_ms(80)
+        fs.write(cfg_path, "name = \"v5-loop\"\nport = 9393\n") ! return
+        time.sleep_ms(80)
+        reloader.close()
+    }()
+    reloader.watch(20)
+    assert(reloader.closed)
+    assert(spy.errors >= 1)
+    assert(reloader.version == 5)
+    assert(reloader.current.name == "v5-loop")
+    assert(reloader.current.port == 9393)
+}

@@ -39,10 +39,44 @@ fn throw_type_error(path: String, source: String, expected: String, actual: json
     throw make_type_error(path, source, expected, actual, secret)
 }
 
-fn parse_bool_string(text: String) ?bool {
-    let lower = text.trim().lower()
-    if lower == "true" || lower == "1" || lower == "yes" || lower == "on" : return true
-    if lower == "false" || lower == "0" || lower == "no" || lower == "off" : return false
+fn parse_bool_string(text: local &[u8]) ?bool {
+    let s: uint = 0
+    let e = text.length
+    while s < e && (text[s] == ' ' || text[s] == '\t' || text[s] == '\r' || text[s] == '\n') : s++
+    while e > s && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r' || text[e - 1] == '\n') : e--
+    let n = e - s
+    if n == 1 {
+        let c0 = text[s]
+        if c0 == '1' : return true
+        if c0 == '0' : return false
+        return null
+    }
+    if n == 2 {
+        let c0 = lower_ascii(text[s])
+        let c1 = lower_ascii(text[s + 1])
+        if c0 == 'o' && c1 == 'n' : return true
+        if c0 == 'n' && c1 == 'o' : return false
+        return null
+    }
+    if n == 3 {
+        let c0 = lower_ascii(text[s])
+        let c1 = lower_ascii(text[s + 1])
+        let c2 = lower_ascii(text[s + 2])
+        if c0 == 'y' && c1 == 'e' && c2 == 's' : return true
+        if c0 == 'o' && c1 == 'f' && c2 == 'f' : return false
+        return null
+    }
+    if n == 4 {
+        if lower_ascii(text[s]) == 't' && lower_ascii(text[s + 1]) == 'r' && lower_ascii(text[s + 2]) == 'u' && lower_ascii(text[s + 3]) == 'e' {
+            return true
+        }
+        return null
+    }
+    if n == 5 {
+        if lower_ascii(text[s]) == 'f' && lower_ascii(text[s + 1]) == 'a' && lower_ascii(text[s + 2]) == 'l' && lower_ascii(text[s + 3]) == 's' && lower_ascii(text[s + 4]) == 'e' {
+            return false
+        }
+    }
     return null
 }
 
@@ -51,28 +85,31 @@ fn parse_bool_string(text: String) ?bool {
 /// Supports signed and compound durations with units `ns`, `us`, `µs`, `ms`, `s`, `m`, `h`,
 /// and `d` (such as `"30s"`, `"5m"`, `"500ms"`, `"1h30m"`, `"2d3h"`, `"1.5s"`, `"-250ms"`,
 /// or `"0"`). Throws `.syntax` on invalid syntax or overflow.
-+ fn parse_duration(text: String) time.Duration !Error {
-    let dur = parse_duration_str(text) ?? {
-        throw .syntax("Invalid duration '" + text + "'", "", 0)
++ fn parse_duration(text: local &[u8]) time.Duration !Error {
+    let dur = parse_duration_bytes(text) ?? {
+        throw .syntax("Invalid duration '" + text.to_string() + "'", "", 0)
     }
     return dur
 }
 
-fn parse_duration_str(text: String) ?time.Duration {
-    let s = text.trim()
-    if s.is_empty() : return null
+fn parse_duration_bytes(text: local &[u8]) ?time.Duration {
+    let start: uint = 0
+    let end = text.length
+    while start < end && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n') : start++
+    while end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n') : end--
+    if start >= end : return null
 
-    let pos: uint = 0
+    let pos = start
     let neg = false
-    if s[pos] == '-' {
+    if text[pos] == '-' {
         neg = true
         pos++
-    } else if s[pos] == '+' {
+    } else if text[pos] == '+' {
         pos++
     }
-    if pos >= s.bytes : return null
+    if pos >= end : return null
 
-    if pos + 1 == s.bytes && s[pos] == '0' {
+    if pos + 1 == end && text[pos] == '0' {
         return time.Duration.of_us(0)
     }
 
@@ -81,12 +118,12 @@ fn parse_duration_str(text: String) ?time.Duration {
     let total_us: u64 = 0
     let parts: uint = 0
 
-    while pos < s.bytes {
+    while pos < end {
         let had_int = false
         let int_part: u64 = 0
-        while pos < s.bytes && s[pos] >= '0' && s[pos] <= '9' {
+        while pos < end && text[pos] >= '0' && text[pos] <= '9' {
             had_int = true
-            let d = (s[pos] - '0').to(u64)
+            let d = (text[pos] - '0').to(u64)
             if int_part > (max_limit - d) / 10 : return null
             int_part = int_part * 10 + d
             pos++
@@ -95,12 +132,12 @@ fn parse_duration_str(text: String) ?time.Duration {
         let had_frac = false
         let frac9: u64 = 0
         let frac_digits: uint = 0
-        if pos < s.bytes && s[pos] == '.' {
+        if pos < end && text[pos] == '.' {
             pos++
-            while pos < s.bytes && s[pos] >= '0' && s[pos] <= '9' {
+            while pos < end && text[pos] >= '0' && text[pos] <= '9' {
                 had_frac = true
                 if frac_digits < 9 {
-                    frac9 = frac9 * 10 + (s[pos] - '0').to(u64)
+                    frac9 = frac9 * 10 + (text[pos] - '0').to(u64)
                     frac_digits++
                 }
                 pos++
@@ -114,8 +151,8 @@ fn parse_duration_str(text: String) ?time.Duration {
         if !had_int && !had_frac : return null
 
         let unit_start = pos
-        while pos < s.bytes {
-            let ch = s[pos]
+        while pos < end {
+            let ch = text[pos]
             if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == 0xc2 || ch == 0xb5 || ch == 0xce || ch == 0xbc {
                 pos++
                 continue
@@ -123,26 +160,30 @@ fn parse_duration_str(text: String) ?time.Duration {
             break
         }
         if pos == unit_start : return null
-        let unit = s.range(unit_start, pos - unit_start)
+        let ulen = pos - unit_start
 
         let term_us: u64 = 0
-        if unit == "ns" {
+        if ulen == 2 && text[unit_start] == 'n' && text[unit_start + 1] == 's' {
             term_us = int_part / 1000
-        } else if unit == "us" || unit == "µs" || unit == "μs" {
+        } else if (ulen == 2 && text[unit_start] == 'u' && text[unit_start + 1] == 's')
+            || (ulen == 3 && text[unit_start + 2] == 's'
+                && ((text[unit_start] == 0xc2 && text[unit_start + 1] == 0xb5)
+                    || (text[unit_start] == 0xce && text[unit_start + 1] == 0xbc))) {
             if int_part > max_limit : return null
             term_us = int_part
-        } else if unit == "ms" {
+        } else if ulen == 2 && text[unit_start] == 'm' && text[unit_start + 1] == 's' {
             let unit_us: u64 = 1_000
             if int_part > max_limit / unit_us : return null
             let whole_us = int_part * unit_us
             let frac_us = frac9 / 1_000_000
             if frac_us > max_limit - whole_us : return null
             term_us = whole_us + frac_us
-        } else if unit == "s" || unit == "m" || unit == "h" || unit == "d" {
+        } else if ulen == 1 && (text[unit_start] == 's' || text[unit_start] == 'm' || text[unit_start] == 'h' || text[unit_start] == 'd') {
+            let u0 = text[unit_start]
             let unit_s: u64 = 1
-            if unit == "m" : unit_s = 60
-            else if unit == "h" : unit_s = 3_600
-            else if unit == "d" : unit_s = 86_400
+            if u0 == 'm' : unit_s = 60
+            else if u0 == 'h' : unit_s = 3_600
+            else if u0 == 'd' : unit_s = 86_400
             let unit_us: u64 = unit_s * 1_000_000
             if int_part > max_limit / unit_us : return null
             let whole_us = int_part * unit_us
@@ -217,7 +258,7 @@ fn value_to[T](
     return value
     #elif T.$is_type_of(time.Duration)
     if value.is_string {
-        let parsed = parse_duration_str(value.string)
+        let parsed = parse_duration_bytes(value.string)
         if isset(parsed) : return parsed
         if meta_coerce(meta) {
             let ms = value.string.trim().to_int() ! {
@@ -250,6 +291,33 @@ fn value_to[T](
     }
     throw_type_error(path, meta_source(meta), "a duration (e.g. \"30s\", \"500ms\") or milliseconds number", value, secret) !>
     return time.Duration.of_us(0)
+    #elif T.$is_type_of(ByteSize)
+    if value.is_string {
+        let parsed = parse_size_bytes(value.string) ?? {
+            throw_type_error(path, meta_source(meta), "a byte size (e.g. \"10MB\", \"512MiB\", \"4096\")", value, secret) !>
+            return ByteSize { bytes: 0 }
+        }
+        return parsed
+    }
+    if value.is_number {
+        let num = value.int_value() ! {
+            if value.is_float {
+                let u = value.string.to_number[u64]() ! {
+                    throw_type_error(path, meta_source(meta), "a non-negative byte count", value, secret) !>
+                    return ByteSize { bytes: 0 }
+                }
+                return ByteSize { bytes: u }
+            }
+            throw_type_error(path, meta_source(meta), "a non-negative byte count", value, secret) !>
+            return ByteSize { bytes: 0 }
+        }
+        if num < 0 {
+            throw_type_error(path, meta_source(meta), "a non-negative byte count", value, secret) !>
+        }
+        return ByteSize { bytes: num.to(u64) }
+    }
+    throw_type_error(path, meta_source(meta), "a byte size (e.g. \"10MB\", \"512MiB\") or byte count", value, secret) !>
+    return ByteSize { bytes: 0 }
     #elif T.$is_type_of(time.DateTime)
     if !value.is_string : throw_type_error(path, meta_source(meta), "an ISO 8601 date/time string", value, secret) !>
     return time.DateTime.from_iso8601(value.string.trim()) ! {
@@ -470,7 +538,7 @@ fn value_to[T](
                 throw .missing(format_path_source(field_path, "") + " is required", field_path, "")
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
                 <- prop.$default_value
-                #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
+                #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(ByteSize) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
                 <- value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth) !>
                 #else
                 throw .missing(format_path_source(field_path, "") + " is missing", field_path, "")
@@ -521,7 +589,7 @@ fn collect_unknown_keys[T](value: json.Value, path: String, out: Array[String], 
     #if T.$is_nullable
     if value.is_null : return
     collect_unknown_keys[T.$nonnull](value, path, out, depth, max_depth)
-    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(ByteSize) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float
     return
     #elif T.$has_method(collect_unknown_config_keys)
     T.collect_unknown_config_keys(value, path, out, depth, max_depth)
@@ -599,7 +667,7 @@ fn validate_value_to[T](
     validate_value_to[T.$nonnull](loader, value, path, meta_path, meta, secret, depth, max_depth, errs)
     #elif T.$has_method(validate_config_value)
     T.validate_config_value(loader, value, path, meta_path, meta, secret, depth, max_depth, errs)
-    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float || T.$has_method(from_config_string) || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_type_of(time.Duration) || T.$is_type_of(ByteSize) || T.$is_type_of(time.DateTime) || T.$is_type_of(url.Url) || T.$is_enum || T.$is_bool || T.$is_integer || T.$is_float || T.$has_method(from_config_string) || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
     let _ = value_to[T](loader, value, path, meta_path, meta, secret, depth, max_depth) ! {
         errs.append(E)
         return
@@ -654,7 +722,7 @@ fn validate_value_to[T](
             errs.append(.missing(format_path_source(field_path, "") + " is required", field_path, ""))
             #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
             // Uses default
-            #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
+            #elif prop.$type.$is_structural && !prop.$type.$is_enum && !prop.$type.$is_type_of(String) && !prop.$type.$is_type_of(json.Value) && !prop.$type.$is_type_of(time.Duration) && !prop.$type.$is_type_of(ByteSize) && !prop.$type.$is_type_of(time.DateTime) && !prop.$type.$is_type_of(url.Url) && !prop.$type.$has_method(from_config_value) && !prop.$type.$has_method(from_config_string) && !prop.$type.$has_method(from_json_value) && !prop.$type.$has_method(from_json_value_auto)
             validate_value_to[prop](loader, json.new_object(), field_path, field_meta_path, null, field_secret, depth + 1, max_depth, errs)
             #else
             errs.append(.missing(format_path_source(field_path, "") + " is missing", field_path, ""))
@@ -708,6 +776,8 @@ fn config_to_json_value(data: $T, stack: Array[uint], depth: uint, max_depth: ui
     if !isset(data) : return null
     return config_to_json_value(data, stack, depth, max_depth)
     #elif T.$is_type_of(time.Duration)
+    return json.new_string(data.to_string())
+    #elif T.$is_type_of(ByteSize)
     return json.new_string(data.to_string())
     #elif T.$is_type_of(time.DateTime)
     return json.new_string(data.to_iso8601())

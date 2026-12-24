@@ -1,0 +1,337 @@
+use valk.io
+
+/// A byte count / data size value supporting SI decimal (`KB`, `MB`, `GB`, `TB`, `PB`) and
+/// IEC binary (`KiB`, `MiB`, `GiB`, `TiB`, `PiB`) units.
+///
+/// Decodes automatically in `Loader.load[T]()` from human-readable strings (such as `"512MiB"`,
+/// `"10MB"`, `"1.5GB"`, `"64Ki"`, `"4096"`) or non-negative integer byte counts.
++ struct ByteSize {
+    /// Raw size in bytes.
+    + bytes: u64 (0)
+
+    /// Creates a `ByteSize` from a raw byte count.
+    + static fn of_bytes(n: u64) ByteSize {
+        return ByteSize { bytes: n }
+    }
+
+    /// Creates a `ByteSize` from decimal kilobytes (`1000` bytes).
+    + static fn of_kb(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_000 }
+    }
+
+    /// Creates a `ByteSize` from binary kibibytes (`1024` bytes).
+    + static fn of_kib(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_024 }
+    }
+
+    /// Creates a `ByteSize` from decimal megabytes (`1000^2` bytes).
+    + static fn of_mb(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_000_000 }
+    }
+
+    /// Creates a `ByteSize` from binary mebibytes (`1024^2` bytes).
+    + static fn of_mib(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_048_576 }
+    }
+
+    /// Creates a `ByteSize` from decimal gigabytes (`1000^3` bytes).
+    + static fn of_gb(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_000_000_000 }
+    }
+
+    /// Creates a `ByteSize` from binary gibibytes (`1024^3` bytes).
+    + static fn of_gib(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_073_741_824 }
+    }
+
+    /// Creates a `ByteSize` from decimal terabytes (`1000^4` bytes).
+    + static fn of_tb(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_000_000_000_000 }
+    }
+
+    /// Creates a `ByteSize` from binary tebibytes (`1024^4` bytes).
+    + static fn of_tib(n: u64) ByteSize {
+        return ByteSize { bytes: n * 1_099_511_627_776 }
+    }
+
+    /// Parses a human-readable byte size string (such as `"10MB"`, `"512MiB"`, `"1.5GB"`, `"4096"`).
+    + static fn parse(text: local &[u8]) ByteSize !Error {
+        return parse_size(text) !>
+    }
+
+    /// Returns the size in decimal kilobytes (`bytes / 1000`).
+    + fn kb() float {
+        return this.bytes.to(float) / 1_000.0
+    }
+
+    /// Returns the size in binary kibibytes (`bytes / 1024`).
+    + fn kib() float {
+        return this.bytes.to(float) / 1_024.0
+    }
+
+    /// Returns the size in decimal megabytes (`bytes / 1000^2`).
+    + fn mb() float {
+        return this.bytes.to(float) / 1_000_000.0
+    }
+
+    /// Returns the size in binary mebibytes (`bytes / 1024^2`).
+    + fn mib() float {
+        return this.bytes.to(float) / 1_048_576.0
+    }
+
+    /// Returns the size in decimal gigabytes (`bytes / 1000^3`).
+    + fn gb() float {
+        return this.bytes.to(float) / 1_000_000_000.0
+    }
+
+    /// Returns the size in binary gibibytes (`bytes / 1024^3`).
+    + fn gib() float {
+        return this.bytes.to(float) / 1_073_741_824.0
+    }
+
+    + fn equals(other: SELF) bool $eq {
+        return this.bytes == other.bytes
+    }
+
+    + fn less_than(other: SELF) bool $lt {
+        return this.bytes < other.bytes
+    }
+
+    + fn greater_than(other: SELF) bool $gt {
+        return this.bytes > other.bytes
+    }
+
+    + fn less_or_equal(other: SELF) bool $lte {
+        return this.bytes <= other.bytes
+    }
+
+    + fn greater_or_equal(other: SELF) bool $gte {
+        return this.bytes >= other.bytes
+    }
+
+    + fn plus(other: SELF) SELF $add {
+        return SELF { bytes: this.bytes + other.bytes }
+    }
+
+    + fn minus(other: SELF) SELF $sub {
+        return SELF { bytes: this.bytes - other.bytes }
+    }
+
+    /// Formats this size into a caller-provided byte slice `out` with zero heap allocations.
+    + fn to_string_in(out: local mut &[u8]) uint !io.IoError {
+        let num = this.bytes
+        let suffix: local &[u8] = "B"
+        if num > 0 {
+            if num % 1_125_899_906_842_624 == 0 {
+                num /= 1_125_899_906_842_624
+                suffix = "PiB"
+            } else if num % 1_000_000_000_000_000 == 0 {
+                num /= 1_000_000_000_000_000
+                suffix = "PB"
+            } else if num % 1_099_511_627_776 == 0 {
+                num /= 1_099_511_627_776
+                suffix = "TiB"
+            } else if num % 1_000_000_000_000 == 0 {
+                num /= 1_000_000_000_000
+                suffix = "TB"
+            } else if num % 1_073_741_824 == 0 {
+                num /= 1_073_741_824
+                suffix = "GiB"
+            } else if num % 1_000_000_000 == 0 {
+                num /= 1_000_000_000
+                suffix = "GB"
+            } else if num % 1_048_576 == 0 {
+                num /= 1_048_576
+                suffix = "MiB"
+            } else if num % 1_000_000 == 0 {
+                num /= 1_000_000
+                suffix = "MB"
+            } else if num % 1_024 == 0 {
+                num /= 1_024
+                suffix = "KiB"
+            } else if num % 1_000 == 0 {
+                num /= 1_000
+                suffix = "KB"
+            }
+        }
+
+        let digits = [u8]{ 0 x 24 }
+        let dlen: uint = 0
+        if num == 0 {
+            digits[0] = '0'
+            dlen = 1
+        } else {
+            let tmp = num
+            while tmp > 0 {
+                digits[dlen] = ('0'.to(u64) + (tmp % 10)).to(u8)
+                tmp /= 10
+                dlen++
+            }
+        }
+
+        let total = dlen + suffix.length
+        if total > out.length : throw .write
+        let i: uint = 0
+        while i < dlen {
+            out[i] = digits[dlen - 1 - i]
+            i++
+        }
+        let j: uint = 0
+        while j < suffix.length {
+            out[dlen + j] = suffix[j]
+            j++
+        }
+        return total
+    }
+
+    /// Formats this size directly to an `io.Writer` and returns the bytes written.
+    + fn to_string_into(out: io.Writer) uint !io.IoError {
+        let buf = [u8]{ 0 x 32 }
+        let n = this.to_string_in(buf) !>
+        io.write_all(out, buf.view(0, n)) !>
+        return n
+    }
+
+    /// Formats this size as a compact round-trippable string (such as `"512MiB"`, `"10MB"`, or `"1536B"`).
+    + fn to_string() String $auto {
+        let buf = [u8]{ 0 x 32 }
+        let n = this.to_string_in(buf) ! 0
+        return buf.view(0, n).to_string()
+    }
+}
+
+/// Parses a human-readable byte size string into a `ByteSize`.
+///
+/// Supports optional whitespace between the number and unit, fractional values (such as `"1.5GiB"`
+/// or `"2.5MB"`), bare byte counts (`"4096"`), SI decimal units (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`,
+/// `T`/`TB`, `P`/`PB`), and IEC binary units (`Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`,
+/// `Pi`/`PiB`), all case-insensitive. Throws `.syntax` on invalid input or `u64` overflow.
++ fn parse_size(text: local &[u8]) ByteSize !Error {
+    let sz = parse_size_bytes(text) ?? {
+        throw .syntax("Invalid byte size '" + text.to_string() + "'", "", 0)
+    }
+    return sz
+}
+
+fn parse_size_bytes(text: local &[u8]) ?ByteSize {
+    let start: uint = 0
+    let end = text.length
+    while start < end && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n') : start++
+    while end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n') : end--
+    if start >= end : return null
+
+    let pos = start
+    if text[pos] == '+' {
+        pos++
+        if pos >= end : return null
+    } else if text[pos] == '-' {
+        return null
+    }
+
+    let max_u64: u64 = 18_446_744_073_709_551_615
+    let int_part: u64 = 0
+    let had_int = false
+    while pos < end && text[pos] >= '0' && text[pos] <= '9' {
+        had_int = true
+        let d = (text[pos] - '0').to(u64)
+        if int_part > (max_u64 - d) / 10 : return null
+        int_part = int_part * 10 + d
+        pos++
+    }
+
+    let frac9: u64 = 0
+    let frac_digits: uint = 0
+    let had_frac = false
+    if pos < end && text[pos] == '.' {
+        pos++
+        while pos < end && text[pos] >= '0' && text[pos] <= '9' {
+            had_frac = true
+            if frac_digits < 9 {
+                frac9 = frac9 * 10 + (text[pos] - '0').to(u64)
+                frac_digits++
+            }
+            pos++
+        }
+        if !had_frac : return null
+        while frac_digits < 9 {
+            frac9 *= 10
+            frac_digits++
+        }
+    }
+
+    if !had_int && !had_frac : return null
+
+    // Allow optional spaces between number and unit (e.g. "10 MB")
+    while pos < end && (text[pos] == ' ' || text[pos] == '\t') : pos++
+
+    let mult = parse_size_unit(text.view(pos, end - pos))
+    if mult == 0 : return null
+
+    if int_part > max_u64 / mult : return null
+    let whole = int_part * mult
+
+    let frac_bytes: u64 = 0
+    if frac9 > 0 {
+        // Compute floor(frac9 * mult / 1_000_000_000) without u64 overflow:
+        // mult = q * 1e9 + r
+        let q = mult / 1_000_000_000
+        let r = mult % 1_000_000_000
+        // frac9 < 1e9 and r < 1e9, so frac9 * r < 1e18 < u64.$max
+        let part1 = frac9 * q
+        let part2 = (frac9 * r) / 1_000_000_000
+        if part1 > max_u64 - part2 : return null
+        frac_bytes = part1 + part2
+    }
+
+    if frac_bytes > max_u64 - whole : return null
+    return ByteSize { bytes: whole + frac_bytes }
+}
+
+fn lower_ascii(ch: u8) u8 $inline {
+    if ch >= 'A' && ch <= 'Z' : return ch + 32
+    return ch
+}
+
+fn parse_size_unit(unit: local &[u8]) u64 {
+    let n = unit.length
+    if n == 0 : return 1
+    let c0 = lower_ascii(unit[0])
+    if n == 1 {
+        if c0 == 'b' : return 1
+        if c0 == 'k' : return 1_000
+        if c0 == 'm' : return 1_000_000
+        if c0 == 'g' : return 1_000_000_000
+        if c0 == 't' : return 1_000_000_000_000
+        if c0 == 'p' : return 1_000_000_000_000_000
+        return 0
+    }
+    let c1 = lower_ascii(unit[1])
+    if n == 2 {
+        if c1 == 'b' {
+            if c0 == 'k' : return 1_000
+            if c0 == 'm' : return 1_000_000
+            if c0 == 'g' : return 1_000_000_000
+            if c0 == 't' : return 1_000_000_000_000
+            if c0 == 'p' : return 1_000_000_000_000_000
+            return 0
+        }
+        if c1 == 'i' {
+            if c0 == 'k' : return 1_024
+            if c0 == 'm' : return 1_048_576
+            if c0 == 'g' : return 1_073_741_824
+            if c0 == 't' : return 1_099_511_627_776
+            if c0 == 'p' : return 1_125_899_906_842_624
+            return 0
+        }
+        return 0
+    }
+    if n == 3 && c1 == 'i' && lower_ascii(unit[2]) == 'b' {
+        if c0 == 'k' : return 1_024
+        if c0 == 'm' : return 1_048_576
+        if c0 == 'g' : return 1_073_741_824
+        if c0 == 't' : return 1_099_511_627_776
+        if c0 == 'p' : return 1_125_899_906_842_624
+        return 0
+    }
+    return 0
+}

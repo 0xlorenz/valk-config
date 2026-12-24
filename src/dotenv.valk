@@ -101,6 +101,42 @@ global dotenv_format_scratch_busy: bool (false)
         return this.pos >= this.data.length
     }
 
+    /// Rewinds this scanner back to the start of its current input while reusing internal buffers.
+    + fn reset() {
+        this.pos = 0
+        this.cur_line = 1
+        this.entry_count = 0
+        this.scratch.clear()
+        let known = this.known
+        if isset(known) : known.clear()
+    }
+
+    /// Returns a scanner over a new `input` slice while reusing this scanner's internal scratch
+    /// buffer and interpolation map capacity.
+    + fn reuse(input: local &[u8], options: DotenvOptions (DotenvOptions{}), base_env: ?Map[String] (null), source: String (".env")) DotenvScanner !Error {
+        if options.max_bytes > 0 && input.length > options.max_bytes {
+            throw .syntax(".env input exceeds maximum size of " + options.max_bytes + " bytes", source, 1)
+        }
+        let body = has_utf8_bom_bytes(input) ? input.view(3, input.length - 3) : input
+        this.scratch.clear()
+        let known = this.known
+        if bytes_contain_interp(body) {
+            if isset(known) : known.clear()
+            else : known = Map[String]{}
+        } else if isset(known) {
+            known.clear()
+        }
+        return DotenvScanner {
+            data: body
+            source: source
+            options: options
+            max_interp_depth: clamp_interp_depth(options.max_interpolation_depth)
+            scratch: this.scratch
+            known: known
+            base_env: base_env
+        }
+    }
+
     fn remaining() uint $inline {
         if this.pos >= this.data.length : return 0
         return this.data.length - this.pos
@@ -428,7 +464,7 @@ global dotenv_format_scratch_busy: bool (false)
                 needs_scratch = true
                 break
             }
-            if ch == '$' && (scan + 1 < this.data.length) && this.data[scan + 1] == '{' {
+            if ch == '$' && (scan + 1 < this.data.length) && (this.data[scan + 1] == '{' || this.data[scan + 1] == '$') {
                 needs_scratch = true
                 break
             }
@@ -467,9 +503,17 @@ global dotenv_format_scratch_busy: bool (false)
                 this.write_double_escape(this.scratch, esc, false, start_line) !>
                 continue
             }
-            if ch == '$' && this.peek_at(1) == '{' {
-                this.read_interpolation(this.scratch, true, true, 0, start_line) !>
-                continue
+            if ch == '$' {
+                let nxt = this.peek_at(1)
+                if nxt == '$' {
+                    this.pos += 2
+                    this.write_byte_checked(this.scratch, '$', start_line) !>
+                    continue
+                }
+                if nxt == '{' {
+                    this.read_interpolation(this.scratch, true, true, 0, start_line) !>
+                    continue
+                }
             }
             if ch == '\r' {
                 this.pos++
@@ -510,7 +554,7 @@ global dotenv_format_scratch_busy: bool (false)
                 needs_scratch = true
                 break
             }
-            if ch == '$' && (scan + 1 < this.data.length) && this.data[scan + 1] == '{' {
+            if ch == '$' && (scan + 1 < this.data.length) && (this.data[scan + 1] == '{' || this.data[scan + 1] == '$') {
                 needs_scratch = true
                 break
             }
@@ -553,14 +597,24 @@ global dotenv_format_scratch_busy: bool (false)
                 prev_space = false
                 continue
             }
-            if ch == '$' && this.peek_at(1) == '{' {
-                let before = this.scratch.length
-                this.read_interpolation(this.scratch, false, true, 0, start_line) !>
-                if this.scratch.length > before {
+            if ch == '$' {
+                let nxt = this.peek_at(1)
+                if nxt == '$' {
+                    this.pos += 2
+                    this.write_byte_checked(this.scratch, '$', start_line) !>
                     trimmed_len = this.scratch.length
                     prev_space = false
+                    continue
                 }
-                continue
+                if nxt == '{' {
+                    let before = this.scratch.length
+                    this.read_interpolation(this.scratch, false, true, 0, start_line) !>
+                    if this.scratch.length > before {
+                        trimmed_len = this.scratch.length
+                        prev_space = false
+                    }
+                    continue
+                }
             }
             this.pos++
             this.write_byte_checked(this.scratch, ch, start_line) !>
@@ -597,13 +651,15 @@ global dotenv_format_scratch_busy: bool (false)
 
         this.pos += 2 // skip `${`
 
-        let name_buf = ByteBuffer.new(16)
+        let name_start = this.pos
+        let name_end = this.pos
         let mod = InterpMod.none
         let closed = false
 
         while this.pos < this.data.length {
             let ch = this.data[this.pos]
             if ch == '}' {
+                name_end = this.pos
                 this.pos++
                 closed = true
                 break
@@ -611,44 +667,54 @@ global dotenv_format_scratch_busy: bool (false)
             if ch == ':' {
                 let nxt = this.peek_at(1)
                 if nxt == '-' {
+                    name_end = this.pos
                     this.pos += 2
                     mod = InterpMod.default_empty
                     break
                 }
                 if nxt == '+' {
+                    name_end = this.pos
                     this.pos += 2
                     mod = InterpMod.alt_nonempty
                     break
                 }
                 if nxt == '?' {
+                    name_end = this.pos
                     this.pos += 2
                     mod = InterpMod.err_empty
                     break
                 }
             }
             if ch == '-' {
+                name_end = this.pos
                 this.pos++
                 mod = InterpMod.default_unset
                 break
             }
             if ch == '+' {
+                name_end = this.pos
                 this.pos++
                 mod = InterpMod.alt_set
                 break
             }
             if ch == '?' {
+                name_end = this.pos
                 this.pos++
                 mod = InterpMod.err_unset
                 break
             }
             if !in_quotes && (ch == '\n' || ch == '\r') : break
-            name_buf.write_byte(this.next_byte())
+            this.next_byte()
         }
 
-        let name = name_buf.into_string().trim()
+        while name_start < name_end && (this.data[name_start] == ' ' || this.data[name_start] == '\t') : name_start++
+        while name_end > name_start && (this.data[name_end - 1] == ' ' || this.data[name_end - 1] == '\t') : name_end--
+        let name_empty = name_start == name_end
+        let name = name_empty ? "" : this.data.view(name_start, name_end - name_start).to_string()
+
         let resolved: ?String = null
         let need_word = false
-        if evaluate && !name.is_empty() {
+        if evaluate && !name_empty {
             resolved = this.lookup_var(name)
             match mod {
                 InterpMod.none => need_word = false
@@ -663,7 +729,7 @@ global dotenv_format_scratch_busy: bool (false)
 
         let word_val = ""
         if mod != InterpMod.none {
-            let word_buf = ByteBuffer.new(16)
+            let word_buf: ?ByteBuffer = need_word ? ByteBuffer.new(16) : null
             while this.pos < this.data.length {
                 let ch = this.data[this.pos]
                 if ch == '}' {
@@ -676,7 +742,7 @@ global dotenv_format_scratch_busy: bool (false)
                         this.pos++
                         if this.pos >= this.data.length : break
                         let esc = this.next_byte()
-                        if need_word {
+                        if isset(word_buf) {
                             this.write_double_escape(word_buf, esc, true, entry_line) !>
                         }
                         continue
@@ -684,16 +750,27 @@ global dotenv_format_scratch_busy: bool (false)
                         let nxt = this.peek_at(1)
                         if nxt == '}' || nxt == '$' {
                             this.pos += 2
-                            if need_word {
+                            if isset(word_buf) {
                                 this.write_byte_checked(word_buf, nxt, entry_line) !>
                             }
                             continue
                         }
                     }
                 }
-                if ch == '$' && this.peek_at(1) == '{' {
-                    this.read_interpolation(word_buf, in_quotes, need_word, depth + 1, entry_line) !>
-                    continue
+                if ch == '$' {
+                    let nxt = this.peek_at(1)
+                    if nxt == '$' {
+                        this.pos += 2
+                        if isset(word_buf) {
+                            this.write_byte_checked(word_buf, '$', entry_line) !>
+                        }
+                        continue
+                    }
+                    if nxt == '{' {
+                        let target = word_buf ?? out
+                        this.read_interpolation(target, in_quotes, need_word, depth + 1, entry_line) !>
+                        continue
+                    }
                 }
                 if in_quotes && ch == '\r' {
                     this.pos++
@@ -701,18 +778,18 @@ global dotenv_format_scratch_busy: bool (false)
                         this.pos++
                     }
                     this.cur_line++
-                    if need_word {
+                    if isset(word_buf) {
                         this.write_byte_checked(word_buf, '\n', entry_line) !>
                     }
                     continue
                 }
                 if !in_quotes && (ch == '\n' || ch == '\r') : break
                 let b = this.next_byte()
-                if need_word {
+                if isset(word_buf) {
                     this.write_byte_checked(word_buf, b, entry_line) !>
                 }
             }
-            if need_word {
+            if isset(word_buf) {
                 word_val = word_buf.into_string()
             }
         }
@@ -913,6 +990,14 @@ fn parse_dotenv_core(input: local &[u8], base_env: ?Map[String], options: Dotenv
     return copy_buf_into_slice(buf, out) !>
 }
 
+/// Formats `values` in `.env` format and writes the result to `path`.
++ fn write_dotenv_file(path: String, values: Map[String], sort_keys: bool (true)) !Error {
+    let text = format_dotenv(values, sort_keys)
+    fs.write(path, text) ! {
+        throw .io("Cannot write .env file '" + path + "'", "", path)
+    }
+}
+
 fn write_dotenv_map(values: Map[String], out: ByteBuffer, sort_keys: bool) {
     if sort_keys {
         let keys = Array[String].new(values.length)
@@ -937,17 +1022,22 @@ fn write_dotenv_entry(out: ByteBuffer, key: String, val: String) {
     if dotenv_needs_quotes(val) {
         out.write_byte('"')
         let i: uint = 0
+        let span_start: uint = 0
         while i < val.bytes {
             let ch = val[i]
-            if ch == '\\' : out.write("\\\\")
-            else if ch == '"' : out.write("\\\"")
-            else if ch == '\n' : out.write("\\n")
-            else if ch == '\r' : out.write("\\r")
-            else if ch == '\t' : out.write("\\t")
-            else if ch == '$' : out.write("\\$")
-            else : out.write_byte(ch)
+            if ch == '\\' || ch == '"' || ch == '\n' || ch == '\r' || ch == '\t' || ch == '$' {
+                if i > span_start : out.write(val.view(span_start, i - span_start))
+                if ch == '\\' : out.write("\\\\")
+                else if ch == '"' : out.write("\\\"")
+                else if ch == '\n' : out.write("\\n")
+                else if ch == '\r' : out.write("\\r")
+                else if ch == '\t' : out.write("\\t")
+                else : out.write("\\$")
+                span_start = i + 1
+            }
             i++
         }
+        if span_start < val.bytes : out.write(val.view(span_start, val.bytes - span_start))
         out.write_byte('"')
     } else {
         out.write(val)
