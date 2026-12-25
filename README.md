@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-config
 
 ## Quick start
 
-```rust
+```v
 use config
 use valk.time
 
@@ -57,7 +57,7 @@ fn main() {
 
 Or load a single file (`.json`, `.toml`, `.yaml`, `.yml`, `.env`) or environment prefix in one line:
 
-```rust
+```v
 let cfg = config.load_file[AppConfig]("config.toml") ! panic(E.message)
 let env_cfg = config.load_env[AppConfig]("APP_") ! panic(E.message)
 ```
@@ -101,7 +101,7 @@ Both API layers enforce identical bounds checks and DoS limits:
 **`.env` interpolation:** Supports `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`, `${VAR+alt}`, `${VAR:?err}`, `${VAR?err}`, config references (`${db.host}`), and `\$`/`$$` escapes. Use `loader.use_process_env(false)` for hermetic tests.
 
 **Hot-reload (`Reloader[T]`):**
-```rust
+```v
 let reloader = config.Reloader[AppConfig].from_files(Array[String]{ "config.toml" }, "APP_") ! panic(E.message)
 defer { reloader.close() }
 reloader.on_change(fn(old_cfg: AppConfig, new_cfg: AppConfig) { println("v" + reloader.version) })
