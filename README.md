@@ -2,7 +2,7 @@
 
 Layered, typed configuration and `.env` loading for Valk — merge JSON, TOML, YAML, `.env`, env vars, and CLI flags into `$tag`-annotated structs with secret redaction and hot-reload.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
